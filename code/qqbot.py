@@ -375,9 +375,6 @@ class Bridge:
         quoted = extract_quoted(data)
         if quoted:
             content = f"[引用: {quoted}]\n{content}" if content else f"[引用: {quoted}]"
-        _scene = data.get("message_scene")
-        _scene_keys = sorted(_scene.keys()) if isinstance(_scene, dict) else type(_scene).__name__
-        log(f"EVENT_KEYS {event} keys={sorted(data.keys())} scene={_scene_keys} quoted={'yes' if quoted else 'no'}")
         if not msg_id or not sender:
             log(f"DROP {event}: 缺 msg_id/sender")
             return None
