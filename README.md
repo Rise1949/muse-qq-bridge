@@ -1,4 +1,4 @@
-# Muse QQ 桥 / Muse QQ Bridge
+# Muse QQ 桥 / Muse QQ Bridge（V1.1）
 
 把 Muse 接入 QQ 官方机器人：私聊 + 群聊 @ 都能用，权限分级写死在桥里（主人全权限、群友只能闲聊答疑、陌生人私聊忽略）。桥常驻在 Muse 云端，不需要自己的服务器。
 
