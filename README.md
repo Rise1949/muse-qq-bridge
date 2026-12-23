@@ -15,7 +15,7 @@ Send this repo's link to your Muse and say **"install this"**. Muse follows [`SK
 - `SKILL.md` — 自动部署说明书（写给 Muse）/ deployment playbook for Muse
 - `code/qqbot.py` — 桥程序（daemon / send / init-secret / health）
 - `console/` — 控制台空间规格与后端参考实现 / console Space spec and reference backend
-- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（30 秒看门狗）、两份 hook 定义草案
+- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（30 秒看门狗）、两份 hook 定义
 - `tests/test_qqbot.py` — mock 测试（假数据，不连网）
 - `run-qq.sh` — 统一入口（自有 venv）
 - `data/`（部署后生成，0700）— secret.enc（AES-256-GCM 密文）、.key（解密密钥，与密文分开存）、config.json、状态与日志；文件均 0600。**绝不上传 data/ 和 venv/**
@@ -36,7 +36,7 @@ Owner: full access. Group members: restricted chat/Q&A only, with cooldown and d
 2. 凭证初始化：`run-qq.sh init-secret` 填 AppID/AppSecret（不回显，直接 AES 加密落盘）。**不要把密钥发聊天。**
 3. 启动 daemon：`run-qq.sh daemon-start`，`run-qq.sh health` 确认 connected。
 4. 首次绑定主人：用 QQ 私聊新机器人发一条消息 → 读 data/unknown-senders.log 核对 openid → 填入 data/config.json 的 owner_c2c_openid；再在群里 @ 机器人一次，核对 member_openid 填入 owner_group_openids（私聊与群聊是两个 ID 空间，都要填）。重启 daemon 生效（config 启动时加载）。
-5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按两份 .hook.json 草案创建 hook 并启用（5 秒查队列唤醒、30 秒看门狗；本地脚本轮询，无消息零额度）。
+5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按两份 .hook.json创建 hook 并启用（5 秒查队列唤醒、30 秒看门狗；本地脚本轮询，无消息零额度）。
 6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。用户在 QQ 里确认收到回复才算装完。
 
 ## 安全说明 / Security

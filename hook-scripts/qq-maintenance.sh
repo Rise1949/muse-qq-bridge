@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# QQ 桥看门狗（草案，未启用）：每 30 秒查 daemon 心跳与队列积压。
+# QQ 桥看门狗：每 30 秒查 daemon 心跳与队列积压。
 # daemon 死了自动拉起；连续拉起失败 3 次才 wake 告警（防抖动误报）；
 # pending 超 5 分钟无人认领告警。纯脚本，正常轮次零额度。
 set -euo pipefail

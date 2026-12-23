@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# QQ 桥消息 hook（草案，未启用）：每 5 秒查 pending 队列，有消息 wake。
+# QQ 桥消息 hook：每 5 秒查 pending 队列，有消息 wake。
 # 桥 daemon 负责收消息落队列；本脚本只管唤醒 worker 与队列自愈，
 # 纯脚本运行、不调用模型，空队列零额度。
 set -euo pipefail
