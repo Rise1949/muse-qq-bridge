@@ -550,8 +550,21 @@ def _write_status(state: str, extra=None):
 async def _run_gateway(bridge: Bridge, tm: TokenManager):
     import asyncio
     import websockets
-    session_id = None
-    last_seq = None
+    # 会话持久化：机器重启后用 Resume 补投掉线期间的消息
+    _sess_path = DATA / "gateway-session.json"
+    session_id, last_seq = None, None
+    try:
+        _saved = json.loads(_sess_path.read_text())
+        session_id, last_seq = _saved.get("session_id"), _saved.get("seq")
+    except Exception:
+        pass
+
+    def _save_session():
+        try:
+            _atomic_write(_sess_path, json.dumps(
+                {"session_id": session_id, "seq": last_seq}) + "\n")
+        except Exception:
+            pass
     rapid = 0
     while True:
         connected_at = time.monotonic()
@@ -597,6 +610,7 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                             data = payload.get("d") or {}
                             if event == "READY":
                                 session_id = data.get("session_id")
+                                _save_session()
                                 _write_status("connected")
                                 log("READY 网关已连接")
                             elif event == "RESUMED":
@@ -605,6 +619,7 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                             elif event in ("GROUP_AT_MESSAGE_CREATE",
                                            "C2C_MESSAGE_CREATE"):
                                 bridge.handle_event(event, data)
+                                _save_session()
                         elif op == 7:
                             log("服务端要求重连")
                             break
@@ -612,6 +627,7 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                             log("会话无效，重新 Identify")
                             session_id = None
                             last_seq = None
+                            _save_session()
                             break
                 finally:
                     hb.cancel()
