@@ -1,6 +1,6 @@
 # Muse QQ 桥 V1.1 — 自动部署说明书（写给 Muse）
 
-用户把本仓库链接发给你、说“装这个”时，照本说明书自动部署。目标：把 Muse 接入 QQ 官方机器人，私聊 + 群聊 @ 都能用，权限分级写死在桥里。部署全程陪用户走完，用户只需在 QQ 开放平台建机器人、在控制台空间录密钥、私聊和群里各发一条测试消息。
+用户把本仓库链接发给你、说“装这个”时，照本说明书自动部署。目标：把 Muse 接入 QQ 官方机器人，私聊 + 群聊 @ 都能用，权限分级写死在桥里。部署全程陪用户走完，用户只需在 QQ 开放平台建机器人、在控制台空间录密钥、发测试消息。**先问用户要私聊+群聊还是仅私聊**，按选择走对应路径，不要默认拉群。
 
 ## 安全红线（先读）
 
@@ -30,7 +30,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 - 状态与日志：你查完桥的 health 和日志尾部后，经 `pushStatus` 写入空间展示。
 
 ### 4. 录密钥（用户操作，你搬运）
-1. 让用户在 QQ 开放平台（q.qq.com）新建机器人应用，场景选**群聊 + 单聊**，记下 AppID 和 AppSecret，提醒密钥页别截图。
+1. 让用户在 QQ 开放平台（q.qq.com）新建机器人应用：要群聊的场景选**群聊 + 单聊**，仅私聊的只选**单聊**即可。记下 AppID 和 AppSecret，提醒密钥页别截图。
 2. 把控制台空间入口发给用户，用户在「密钥」区填 AppID/AppSecret 提交。空间后端用与桥兼容的 AES-256-GCM 加密（格式见 `console/README.md`），只暂存密文与解密密钥的 base64，不存明文、不回显；覆盖未搬运的暂存需二次确认。
 3. 用户说填好后，你调 `getStagedSecret` 取暂存，把 `secret.enc` 与 `.key` 原样写入 `~/workspace/qq-bridge/data/`（目录 0700、文件 0600），再调 `clearStagedSecret` 清除暂存。全程不读、不复述密钥内容。
    - 备选（无控制台时）：用户在本机终端跑 `run-qq.sh init-secret` 不回显录入。
@@ -48,15 +48,14 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 - worker 处理规矩（写进 watch 的 prompt）：原子认领 pending 为 processing 并续租；主人消息可干活，群友受限只闲聊；回复前合并连发最多 3 轮；用 `run-qq.sh send` 被动回复（msg_id 幂等键防重复）；处理完删 processing；告警只报主聊天，不往 QQ 发。
 
 ### 7. 首次绑定主人
-1. 让用户私聊新机器人发一条任意消息（暂时不回复是正常的），再把机器人拉进群 @ 它发一条。
-2. 你读 `data/unknown-senders.log` 和桥日志核对 openid：私聊 user_openid 填 `data/config.json` 的 `owner_c2c_openid`，群 member_openid 填 `owner_group_openids`（两套 ID 空间，都要填）。openid 不在聊天里复述全量。
-3. 重启 daemon（`./run-qq.sh stop` 后 `daemon-start`，或 kill pid 后启动），health 确认 `owner_c2c_bound=true`、`owner_group_bound>=1`、connected。
+1. 让用户私聊新机器人发一条任意消息（暂时不回复是正常的）；要群聊的再把机器人拉进群 @ 它发一条。**仅私聊的跳过拉群这步。**
+2. 你读 `data/unknown-senders.log` 和桥日志核对 openid：私聊 user_openid 填 `data/config.json` 的 `owner_c2c_openid`；要群聊的再把群 member_openid 填 `owner_group_openids`（两套 ID 空间）。仅私聊的把 `group_enabled` 设为 `false`。openid 不在聊天里复述全量。
+3. 重启 daemon，health 确认 `owner_c2c_bound=true`、connected（要群聊的另确认 `owner_group_bound>=1`）。
 
-### 8. 四项实测（用户确认收到回复才算装完）
+### 8. 实测（用户确认收到回复才算装完）
 1. 主人私聊 → 收到回复
-2. 主人群里 @ → 收到回复
-3. 群友 @ → 只闲聊答疑，要求干活被婉拒（冷却 60 秒、每人每日 20 条、全体每日 100 条，超限静默）
-4. 陌生人私聊 → 无反应、不入队
+2. 陌生人私聊 → 无反应、不入队
+3. 仅私聊模式到此完成；要群聊的再测：主人群里 @ → 收到回复；群友 @ → 只闲聊答疑，要求干活被婉拒（冷却 60 秒、每人每日 20 条、全体每日 100 条，超限静默）
 
 接收通不等于发送通：必须用户在 QQ 里亲眼确认收到回复。冷启动回复约一分钟属正常。
 
