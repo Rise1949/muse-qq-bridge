@@ -57,6 +57,7 @@ DEFAULT_CONFIG = {
     "guest_daily_limit": 20,       # 群友每人每日上限
     "guest_daily_total_limit": 100,  # 群友全体每日上限（防刷额度）
     "group_enabled": True,         # 群聊开关；False=仅私聊，群 @ 一律忽略
+    "recovery_notice_enabled": True,  # 断线恢复后主动提醒主人开关
 }
 
 
@@ -639,7 +640,8 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                                     _need_notice = False
                                     _cfg = load_config()
                                     _owner = _cfg.get("owner_c2c_openid")
-                                    if _owner:
+                                    if _owner and _cfg.get(
+                                            "recovery_notice_enabled", True):
                                         _mins = max(1, _gap // 60)
                                         _r = Sender(tm).send_active_c2c(
                                             _owner,
