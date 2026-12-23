@@ -43,7 +43,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 ### 6. 装两个 hook
 - `qq-bridge-watch`：每 5 秒查 pending 队列，有消息唤醒你处理并回复。脚本复制 `hook-scripts/qq-watch.sh`，定义照 `hook-scripts/qq-bridge-watch.hook.json`（enabled 改 true，路径按实际部署改）。
-- `qq-bridge-maintenance`：每 2 分钟看门狗，daemon 心跳超时自动拉起，队列积压超 5 分钟告警。脚本复制 `hook-scripts/qq-maintenance.sh`，定义照 `hook-scripts/qq-bridge-maintenance.hook.json`。
+- `qq-bridge-maintenance`：每 30 秒看门狗，daemon 心跳超时自动拉起，队列积压超 5 分钟告警。脚本复制 `hook-scripts/qq-maintenance.sh`，定义照 `hook-scripts/qq-bridge-maintenance.hook.json`。
 - 两个 hook 都是本地脚本轮询：无消息时静默、零额度；只有真消息唤醒或故障告警才消耗额度。先向用户说明这一点再启用。
 - worker 处理规矩（写进 watch 的 prompt）：原子认领 pending 为 processing 并续租；主人消息可干活，群友受限只闲聊；回复前合并连发最多 3 轮；用 `run-qq.sh send` 被动回复（msg_id 幂等键防重复）；处理完删 processing；告警只报主聊天，不往 QQ 发。
 
@@ -64,7 +64,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 - **控制台改设置**：群聊开关（`group_enabled`，关=仅私聊，群 @ 一律忽略）、群友冷却/上限数字在控制台「权限」区改 → 暂存 → 你取走写进 config.json → 重启 daemon 生效。改完回读 health 并告知用户。
 - **换密钥**：开放平台重置 AppSecret 后，在控制台重新录入，走第 4 步搬运流程，重启 daemon。
-- **掉线**：桥有自动重连（1 秒起退避）和 2 分钟看门狗。用户说 QQ 没回复时先查 `./run-qq.sh health` 和 `data/bridge.log` 尾部；掉线期间的消息 QQ 不一定补投，让用户重发。
+- **掉线**：桥有自动重连（1 秒起退避）和 30 秒看门狗。用户说 QQ 没回复时先查 `./run-qq.sh health` 和 `data/bridge.log` 尾部；掉线期间的消息 QQ 不一定补投，让用户重发。
 - **状态同步**：用户打开控制台点刷新时，你把 health、绑定状态、队列积压、最近日志（不含密钥与消息正文）经 `pushStatus` 写进空间。
 
 ## 已知限制
