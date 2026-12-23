@@ -51,7 +51,10 @@ The AppSecret is entered via the console Space (encrypted staging, moved by Muse
 ## 已知限制 / Limitations
 
 - 只文字；图片/文件/语音未做（v2 再加）。Text only for now.
-- 被动回复窗口：单聊/群聊 60 分钟（单聊每条可回 4 次、群聊默认 5 次、群主管理员 50 次）；冷启动约 1 分钟在窗口内。主动推送未做（官方限制多、用户可关）。
+- 被动回复窗口：单聊/群聊 60 分钟（单聊每条可回 4 次、群聊默认 5 次、群主管理员 50 次）；冷启动约 1 分钟在窗口内。
+- 群消息权限：在 QQ 开放平台把「群聊消息」设为获取群内全部消息后，非 @ 消息只存最近 50 条上下文、不回复不唤醒，有人 @ 时附带最近 10 条，机器人能接上话题；保持默认档则只收到 @ 消息。
+- 恢复提醒：断线恢复且消息可能丢失时主动私聊主人，控制台可关。
+- Passive-reply window: 60 minutes. With the "all group messages" permission on the QQ open platform, non-@ messages are kept as recent context only (no reply, no wake-up); the last 10 are attached when someone @s the bot. A recovery notice DMs the owner after an outage that may have dropped messages (toggleable in the console).
 - 长文本按 1500 字分段；分段每段占一次被动回复次数。
 - 去重为内存 1 小时窗口；daemon 重启后网关重投的旧消息可能重复入队，靠 send 幂等键防重复回复。
 - 网关连接可能掉线，桥有自动重连 + 30 秒看门狗；掉线期间的消息 QQ 不一定补投，没回就重发。
