@@ -326,6 +326,26 @@ class Gatekeeper:
 
 
 # ---------------------------------------------------------------- 事件处理
+def extract_quoted(data: dict) -> str:
+    """从事件里提取被引用消息的文本（兼容多种字段名）。"""
+    for key in ("message_reference", "reference", "quote", "quoted_message"):
+        ref = data.get(key)
+        if isinstance(ref, dict):
+            for k in ("content", "text", "msg_content"):
+                v = ref.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()[:500]
+    elems = data.get("msg_elements") or data.get("elements")
+    if isinstance(elems, list):
+        for el in elems:
+            if isinstance(el, dict):
+                for k in ("content", "text"):
+                    v = el.get(k)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()[:500]
+    return ""
+
+
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time):
         self.cfg = cfg if cfg is not None else load_config()
@@ -350,6 +370,11 @@ class Bridge:
             return None
         msg_id = data.get("id", "")
         content = (data.get("content") or "").strip()
+        # 引用回复：QQ 把被引内容放在引用字段里，content 只有新文本
+        quoted = extract_quoted(data)
+        if quoted:
+            content = f"[引用: {quoted}]\n{content}" if content else f"[引用: {quoted}]"
+        log(f"EVENT_KEYS {event} keys={sorted(data.keys())} quoted={'yes' if quoted else 'no'}")
         if not msg_id or not sender:
             log(f"DROP {event}: 缺 msg_id/sender")
             return None
