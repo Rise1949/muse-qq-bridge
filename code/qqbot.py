@@ -520,6 +520,20 @@ class Sender:
         return {"ok": True, "parts": sent, "error": ""}
 
 
+    def send_active_c2c(self, to_openid: str, text: str) -> dict:
+        """主动私聊（无 msg_id，有配额，仅恢复提醒用）。"""
+        url = f"{QQ_API_BASE}/v2/users/{to_openid}/messages"
+        headers = {"Authorization": f"QQBot {self.tm.token()}"}
+        try:
+            status, body = self._http_post(
+                url, headers, {"content": text, "msg_type": 0})
+        except Exception as e:
+            return {"ok": False, "error": f"发送异常: {e}"}
+        if status >= 400:
+            return {"ok": False, "error": f"HTTP {status}: {body[:200]}"}
+        return {"ok": True, "error": ""}
+
+
 def cmd_send(args) -> int:
     text = sys.stdin.read()
     app_id, app_secret = decrypt_secret()
@@ -566,6 +580,14 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
         except Exception:
             pass
     rapid = 0
+    # 恢复提醒：启动时心跳已停 >3 分钟且 Resume 没补上，主动提醒主人
+    _hb = DATA / "daemon-heartbeat"
+    _gap = 0
+    try:
+        _gap = int(time.time() - _hb.stat().st_mtime)
+    except OSError:
+        pass
+    _need_notice = _gap > 180
     while True:
         connected_at = time.monotonic()
         try:
@@ -613,9 +635,22 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                                 _save_session()
                                 _write_status("connected")
                                 log("READY 网关已连接")
+                                if _need_notice:
+                                    _need_notice = False
+                                    _cfg = load_config()
+                                    _owner = _cfg.get("owner_c2c_openid")
+                                    if _owner:
+                                        _mins = max(1, _gap // 60)
+                                        _r = Sender(tm).send_active_c2c(
+                                            _owner,
+                                            f"我刚恢复连接（断了约 {_mins} 分钟），"
+                                            "这段时间发的消息可能没收到，"
+                                            "没回的请重发一条。")
+                                        log(f"恢复提醒 {'已发送' if _r['ok'] else '失败: ' + _r['error']}")
                             elif event == "RESUMED":
                                 _write_status("connected")
                                 log("RESUMED 会话已恢复")
+                                _need_notice = False
                             elif event in ("GROUP_AT_MESSAGE_CREATE",
                                            "C2C_MESSAGE_CREATE"):
                                 bridge.handle_event(event, data)
