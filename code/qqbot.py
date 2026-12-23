@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""QQ 官方机器人桥（文字版 v1）。
+
+架构照微信桥：本程序常驻连 QQ 官方 WebSocket 网关收群 @ / 私聊消息，
+过滤权限后写 pending 队列；hook 每 5 秒查队列唤醒 Muse；回复经
+本程序 send 命令用原 msg_id 被动回复。
+
+安全默认：
+- AppSecret 以 AES-256-GCM 加密存 data/secret.enc，解密密钥单独存
+  data/.key，两者均 0600、data 目录 0700。密钥从不进日志/队列。
+- 主人自动绑定默认关闭。主人 openid 由主对话人工填入 data/config.json；
+  未绑定的私聊一律忽略（只把 openid 记入 unknown-senders.log 供人工
+  核对，方便首次绑定时确认哪串是主人的）。
+- 群友 @ 标记 restricted，只能闲聊答疑；带每人冷却与每日上限。
+- 陌生人私聊不入队、不唤醒。
+
+子命令：
+  init-secret   交互填 AppID/AppSecret 并加密落盘（不回显）
+  daemon        前台常驻（网关长连接）
+  daemon-start  后台拉起 daemon（pidfile 管理，看门狗用）
+  daemon-stop   停 daemon
+  send          被动回复：--session c2c|group --to OPENID --msg-id ID
+                --key 幂等键，正文走 stdin
+  health        打印健康状态 JSON（不含任何密钥）
+"""
+import argparse
+import base64
+import fcntl
+import getpass
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------- 路径/常量
+BASE = Path(os.environ.get(
+    "QQ_BRIDGE_DIR", Path(__file__).resolve().parent.parent))
+DATA = Path(os.environ.get("QQ_DATA_DIR", BASE / "data"))
+STATE_DIR = Path(os.environ.get(
+    "QQ_HOOK_STATE_DIR", Path.home() / "hooks" / "state"))
+PENDING = STATE_DIR / "qq-pending.json"
+PROCESSING = STATE_DIR / "qq-processing.json"
+
+QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+QQ_API_BASE = "https://api.sgroup.qq.com"
+QQ_WS_URL = "wss://api.sgroup.qq.com/websocket"
+INTENT_GROUP_AND_C2C = 1 << 25  # GROUP_AND_C2C_EVENT：群 @ + 私聊
+MAX_CHARS = 1500  # 单条保守上限，长文本按此分段
+
+DEFAULT_CONFIG = {
+    "owner_c2c_openid": "",        # 主人私聊 user_openid（人工填）
+    "owner_group_openids": [],     # 主人群聊 member_openid 列表（人工填）
+    "auto_bind_first_c2c": False,  # 安全默认：关闭自动绑定
+    "guest_cooldown_secs": 60,     # 群友每人冷却
+    "guest_daily_limit": 20,       # 群友每人每日上限
+    "guest_daily_total_limit": 100,  # 群友全体每日上限（防刷额度）
+}
+
+
+def _ensure_dirs():
+    DATA.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(DATA, 0o700)
+    except OSError:
+        pass
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _atomic_write(path: Path, text: str, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def log(msg: str):
+    """日志只记事件与结果，永不记密钥/token/消息正文。"""
+    _ensure_dirs()
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+    try:
+        with open(DATA / "bridge.log", "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+    print(line, end="", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- 配置
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    p = DATA / "config.json"
+    if p.exists():
+        try:
+            cfg.update(json.loads(p.read_text(encoding="utf-8")))
+        except (ValueError, OSError) as e:
+            raise SystemExit(f"config.json 损坏，拒绝启动（失败关闭）: {e}")
+    return cfg
+
+
+def save_config(cfg: dict):
+    _ensure_dirs()
+    _atomic_write(DATA / "config.json",
+                  json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------- 密钥加密
+def _key_path():
+    return DATA / ".key"
+
+
+def _secret_path():
+    return DATA / "secret.enc"
+
+
+def _load_or_create_key() -> bytes:
+    _ensure_dirs()
+    p = _key_path()
+    if p.exists():
+        key = p.read_bytes()
+        if len(key) != 32:
+            raise SystemExit(".key 长度异常，拒绝继续")
+        return key
+    key = os.urandom(32)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, key)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return key
+
+
+def encrypt_secret(app_id: str, app_secret: str) -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = _load_or_create_key()
+    nonce = os.urandom(12)
+    payload = json.dumps(
+        {"app_id": app_id, "app_secret": app_secret}).encode("utf-8")
+    ct = AESGCM(key).encrypt(nonce, payload, b"qq-bridge-v1")
+    blob = {"v": 1,
+            "nonce": base64.b64encode(nonce).decode(),
+            "ciphertext": base64.b64encode(ct).decode()}
+    _atomic_write(_secret_path(), json.dumps(blob) + "\n")
+
+
+def decrypt_secret() -> tuple:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if not _secret_path().exists():
+        raise SystemExit("secret.enc 不存在：先跑 init-secret 初始化")
+    key = _load_or_create_key()
+    blob = json.loads(_secret_path().read_text(encoding="utf-8"))
+    nonce = base64.b64decode(blob["nonce"])
+    ct = base64.b64decode(blob["ciphertext"])
+    payload = AESGCM(key).decrypt(nonce, ct, b"qq-bridge-v1")
+    d = json.loads(payload.decode("utf-8"))
+    return d["app_id"], d["app_secret"]
+
+
+def cmd_init_secret(_args) -> int:
+    """本地初始化：安全入口填入后直接加密落盘，不回显、不写日志。"""
+    print("初始化 QQ 机器人凭证（输入不回显，加密后落盘）")
+    app_id = getpass.getpass("AppID: ").strip()
+    app_secret = getpass.getpass("AppSecret: ").strip()
+    if not app_id or not app_secret:
+        print("AppID/AppSecret 不能为空，未写入", file=sys.stderr)
+        return 1
+    encrypt_secret(app_id, app_secret)
+    if not (DATA / "config.json").exists():
+        save_config(dict(DEFAULT_CONFIG))
+    print("已加密落盘：data/secret.enc（0600），解密密钥 data/.key（0600）")
+    print("下一步：启动 daemon 后用你的 QQ 私聊机器人发一条消息，"
+          "主对话从 unknown-senders.log 核对并填入主人 openid。")
+    return 0
+
+
+# ---------------------------------------------------------------- Token
+class TokenManager:
+    """access_token 管理：提前 120 秒续期。fetcher/clock 可注入便于测试。"""
+
+    def __init__(self, app_id, app_secret, fetcher=None, clock=time.time):
+        self.app_id = app_id
+        self._app_secret = app_secret
+        self._fetcher = fetcher or self._http_fetch
+        self._clock = clock
+        self._token = ""
+        self._expires_at = 0.0
+
+    def _http_fetch(self):
+        import requests
+        resp = requests.post(
+            QQ_TOKEN_URL,
+            json={"appId": self.app_id, "clientSecret": self._app_secret},
+            timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def token(self) -> str:
+        if not self._token or self._clock() >= self._expires_at:
+            data = self._fetcher()
+            tok = data.get("access_token", "")
+            if not tok:
+                raise RuntimeError(
+                    f"换 token 失败：{str(data)[:200]}")
+            self._token = tok
+            self._expires_at = (
+                self._clock() + int(data.get("expires_in", 7200)) - 120)
+        return self._token
+
+
+# ---------------------------------------------------------------- 队列
+class PendingQueue:
+    """pending 队列：{"msgs":[...]}，与微信桥同格式，flock + 原子写。"""
+
+    def __init__(self, path=PENDING):
+        self.path = Path(path)
+
+    def _read(self) -> list:
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return []
+        d = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or not isinstance(d.get("msgs"), list):
+            raise ValueError("pending 队列结构异常")
+        return d["msgs"]
+
+    def append(self, entry: dict) -> int:
+        _ensure_dirs()
+        lock_path = self.path.with_suffix(".lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                msgs = self._read()
+            except ValueError:
+                iso = self.path.with_name(
+                    f"{self.path.name}.corrupt-{int(time.time())}")
+                os.replace(self.path, iso)
+                log(f"PENDING_CORRUPT: 隔离为 {iso.name}")
+                msgs = []
+            msgs.append(entry)
+            _atomic_write(self.path, json.dumps(
+                {"msgs": msgs}, ensure_ascii=False) + "\n")
+            return len(msgs)
+
+    def count(self) -> int:
+        try:
+            return len(self._read())
+        except (ValueError, OSError):
+            return -1
+
+
+# ---------------------------------------------------------------- 权限/限流
+class Gatekeeper:
+    """权限分级 + 群友限流。状态落 data/guest-state.json。"""
+
+    def __init__(self, cfg, clock=time.time):
+        self.cfg = cfg
+        self._clock = clock
+        self._state_path = DATA / "guest-state.json"
+
+    def _load_state(self) -> dict:
+        if self._state_path.exists():
+            try:
+                return json.loads(
+                    self._state_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                pass
+        return {"day": "", "per_user": {}, "total": 0, "last_at": {}}
+
+    def _save_state(self, st: dict):
+        _ensure_dirs()
+        _atomic_write(self._state_path, json.dumps(st) + "\n")
+
+    def classify(self, session_type: str, sender_openid: str):
+        """返回 (role, reason)。role: owner / guest / ignore。"""
+        cfg = self.cfg
+        if session_type == "c2c":
+            if cfg["owner_c2c_openid"] and \
+                    sender_openid == cfg["owner_c2c_openid"]:
+                return "owner", ""
+            if not cfg["owner_c2c_openid"] and cfg["auto_bind_first_c2c"]:
+                cfg["owner_c2c_openid"] = sender_openid
+                save_config(cfg)
+                log("AUTO_BIND: 首个私聊者已绑定为主人（开关开启状态下）")
+                return "owner", ""
+            return "ignore", "stranger_c2c"
+        # group
+        if sender_openid in cfg["owner_group_openids"]:
+            return "owner", ""
+        return "guest", ""
+
+    def guest_allowed(self, sender_openid: str):
+        """群友冷却+每日上限。返回 (allowed, reason)。"""
+        now = self._clock()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        st = self._load_state()
+        if st.get("day") != day:
+            st = {"day": day, "per_user": {}, "total": 0,
+                  "last_at": st.get("last_at", {})}
+        last = st["last_at"].get(sender_openid, 0)
+        if now - last < self.cfg["guest_cooldown_secs"]:
+            return False, "cooldown"
+        if st["per_user"].get(sender_openid, 0) >= \
+                self.cfg["guest_daily_limit"]:
+            return False, "daily_limit"
+        if st["total"] >= self.cfg["guest_daily_total_limit"]:
+            return False, "daily_total_limit"
+        st["last_at"][sender_openid] = now
+        st["per_user"][sender_openid] = \
+            st["per_user"].get(sender_openid, 0) + 1
+        st["total"] += 1
+        self._save_state(st)
+        return True, ""
+
+
+# ---------------------------------------------------------------- 事件处理
+class Bridge:
+    def __init__(self, cfg=None, queue=None, clock=time.time):
+        self.cfg = cfg if cfg is not None else load_config()
+        self.queue = queue or PendingQueue()
+        self.gate = Gatekeeper(self.cfg, clock=clock)
+        self._clock = clock
+        self._seen = {}  # msg_id -> ts，去重（内存，重启后靠队列侧幂等）
+
+    def handle_event(self, event: str, data: dict):
+        """处理网关 Dispatch 事件。返回入队条目或 None（忽略）。"""
+        if event == "GROUP_AT_MESSAGE_CREATE":
+            session_type = "group"
+            author = data.get("author") or {}
+            sender = author.get("member_openid", "")
+            group_openid = data.get("group_openid", "")
+        elif event == "C2C_MESSAGE_CREATE":
+            session_type = "c2c"
+            author = data.get("author") or {}
+            sender = author.get("user_openid", "") or author.get("id", "")
+            group_openid = ""
+        else:
+            return None
+        msg_id = data.get("id", "")
+        content = (data.get("content") or "").strip()
+        if not msg_id or not sender:
+            log(f"DROP {event}: 缺 msg_id/sender")
+            return None
+        now = self._clock()
+        # 去重：同一 msg_id 只入队一次（网关重投/resume 重放）
+        self._seen = {k: v for k, v in self._seen.items()
+                      if now - v < 3600}
+        if msg_id in self._seen:
+            log(f"DEDUP {session_type} msg_id 已处理，跳过")
+            return None
+        role, reason = self.gate.classify(session_type, sender)
+        if role == "ignore":
+            self._record_unknown(sender)
+            log(f"IGNORE stranger c2c openid={sender[:8]}…")
+            return None
+        if role == "guest":
+            allowed, why = self.gate.guest_allowed(sender)
+            if not allowed:
+                log(f"GUEST_LIMIT {why} openid={sender[:8]}…")
+                return None
+        self._seen[msg_id] = now
+        entry = {
+            "message_id": msg_id,
+            "session_type": session_type,
+            "sender_openid": sender,
+            "group_openid": group_openid,
+            "content": content,
+            "timestamp": data.get("timestamp", ""),
+            "received_at": int(now),
+            "role": role,
+            "restricted": role == "guest",
+        }
+        n = self.queue.append(entry)
+        log(f"QUEUED {session_type} role={role} pending={n}")
+        return entry
+
+    def _record_unknown(self, openid: str):
+        """陌生私聊只记 openid（供首次绑定人工核对），不记正文。"""
+        _ensure_dirs()
+        try:
+            with open(DATA / "unknown-senders.log", "a",
+                      encoding="utf-8") as f:
+                f.write(f"{int(self._clock())} {openid}\n")
+            os.chmod(DATA / "unknown-senders.log", 0o600)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- 发送
+def split_text(text: str, limit: int = MAX_CHARS) -> list:
+    """长文本分段：优先在换行处切，其次硬切。"""
+    text = text.strip()
+    if not text:
+        return []
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n")
+    if text:
+        parts.append(text)
+    return [p for p in parts if p]
+
+
+class Sender:
+    """被动回复发送：msg_seq 持久递增 + 幂等键账本。http 可注入测试。"""
+
+    def __init__(self, token_mgr, http_post=None):
+        self.tm = token_mgr
+        self._http_post = http_post or self._requests_post
+        self._seq_path = DATA / "msg-seq.json"
+        self._ledger_path = DATA / "sent-ledger.json"
+
+    @staticmethod
+    def _requests_post(url, headers, payload):
+        import requests
+        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        return resp.status_code, resp.text
+
+    def _load_json(self, path, default):
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                pass
+        return default
+
+    def _next_seq(self, msg_id: str) -> int:
+        _ensure_dirs()
+        lock_path = self._seq_path.with_suffix(".lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            seqs = self._load_json(self._seq_path, {})
+            seq = int(seqs.get(msg_id, 0)) + 1
+            seqs[msg_id] = seq
+            if len(seqs) > 500:  # 只保留最近的，防无限增长
+                seqs = dict(list(seqs.items())[-200:])
+                seqs[msg_id] = seq
+            _atomic_write(self._seq_path, json.dumps(seqs) + "\n")
+            return seq
+
+    def send(self, session_type: str, to_openid: str, msg_id: str,
+             text: str, key: str = "") -> dict:
+        """返回 {ok, parts, error}。失败明确报错，不静默。"""
+        _ensure_dirs()
+        if key:
+            ledger = self._load_json(self._ledger_path, {})
+            if key in ledger:
+                return {"ok": True, "parts": 0,
+                        "error": "SEND_ALREADY_SENT"}
+        if session_type == "c2c":
+            url = f"{QQ_API_BASE}/v2/users/{to_openid}/messages"
+        elif session_type == "group":
+            url = f"{QQ_API_BASE}/v2/groups/{to_openid}/messages"
+        else:
+            return {"ok": False, "parts": 0,
+                    "error": f"未知 session_type: {session_type}"}
+        parts = split_text(text)
+        if not parts:
+            return {"ok": False, "parts": 0, "error": "正文为空"}
+        headers = {"Authorization": f"QQBot {self.tm.token()}"}
+        sent = 0
+        for part in parts:
+            payload = {"content": part, "msg_type": 0,
+                       "msg_id": msg_id, "msg_seq": self._next_seq(msg_id)}
+            try:
+                status, body = self._http_post(url, headers, payload)
+            except Exception as e:  # 网络异常明确报错
+                return {"ok": False, "parts": sent,
+                        "error": f"发送异常: {e}"}
+            if status >= 400:
+                return {"ok": False, "parts": sent,
+                        "error": f"HTTP {status}: {body[:200]}"}
+            sent += 1
+        if key:
+            ledger = self._load_json(self._ledger_path, {})
+            ledger[key] = int(time.time())
+            if len(ledger) > 1000:
+                ledger = dict(list(ledger.items())[-500:])
+            _atomic_write(self._ledger_path, json.dumps(ledger) + "\n")
+        return {"ok": True, "parts": sent, "error": ""}
+
+
+def cmd_send(args) -> int:
+    text = sys.stdin.read()
+    app_id, app_secret = decrypt_secret()
+    sender = Sender(TokenManager(app_id, app_secret))
+    result = sender.send(args.session, args.to, args.msg_id, text,
+                         key=args.key)
+    if result["error"] == "SEND_ALREADY_SENT":
+        print("SEND_ALREADY_SENT")
+        return 0
+    if not result["ok"]:
+        print(f"SEND_FAILED parts={result['parts']} {result['error']}",
+              file=sys.stderr)
+        return 1
+    print(f"SEND_OK parts={result['parts']}")
+    return 0
+
+
+# ---------------------------------------------------------------- Daemon
+def _write_status(state: str, extra=None):
+    _ensure_dirs()
+    d = {"state": state, "ts": int(time.time()), "pid": os.getpid()}
+    if extra:
+        d.update(extra)
+    _atomic_write(DATA / "daemon-status.json", json.dumps(d) + "\n")
+    (DATA / "daemon-heartbeat").touch()
+
+
+async def _run_gateway(bridge: Bridge, tm: TokenManager):
+    import asyncio
+    import websockets
+    session_id = None
+    last_seq = None
+    rapid = 0
+    while True:
+        connected_at = time.monotonic()
+        try:
+            token = tm.token()
+            async with websockets.connect(
+                    QQ_WS_URL, ping_interval=None, ping_timeout=None,
+                    open_timeout=20, close_timeout=5) as ws:
+                heartbeat_interval = 30.0
+                hello = json.loads(await ws.recv())
+                if hello.get("op") == 10:
+                    heartbeat_interval = \
+                        hello["d"]["heartbeat_interval"] / 1000.0
+                if session_id:
+                    await ws.send(json.dumps({"op": 6, "d": {
+                        "token": f"QQBot {token}",
+                        "session_id": session_id, "seq": last_seq}}))
+                else:
+                    await ws.send(json.dumps({"op": 2, "d": {
+                        "token": f"QQBot {token}",
+                        "intents": INTENT_GROUP_AND_C2C,
+                        "shard": [0, 1],
+                        "properties": {"$os": "linux",
+                                       "$browser": "qq-bridge",
+                                       "$device": "qq-bridge"}}}))
+
+                async def heartbeat():
+                    while True:
+                        await asyncio.sleep(heartbeat_interval)
+                        await ws.send(json.dumps(
+                            {"op": 1, "d": last_seq}))
+                        (DATA / "daemon-heartbeat").touch()
+
+                hb = asyncio.create_task(heartbeat())
+                try:
+                    async for raw in ws:
+                        payload = json.loads(raw)
+                        if payload.get("s") is not None:
+                            last_seq = payload["s"]
+                        op = payload.get("op")
+                        if op == 0:
+                            event = payload.get("t")
+                            data = payload.get("d") or {}
+                            if event == "READY":
+                                session_id = data.get("session_id")
+                                _write_status("connected")
+                                log("READY 网关已连接")
+                            elif event == "RESUMED":
+                                _write_status("connected")
+                                log("RESUMED 会话已恢复")
+                            elif event in ("GROUP_AT_MESSAGE_CREATE",
+                                           "C2C_MESSAGE_CREATE"):
+                                bridge.handle_event(event, data)
+                        elif op == 7:
+                            log("服务端要求重连")
+                            break
+                        elif op == 9:
+                            log("会话无效，重新 Identify")
+                            session_id = None
+                            last_seq = None
+                            break
+                finally:
+                    hb.cancel()
+        except Exception as e:
+            log(f"网关连接异常: {type(e).__name__}: {e}")
+            _write_status("error", {"error": type(e).__name__})
+        if time.monotonic() - connected_at >= 60:
+            rapid = 0
+            delay = 1
+        else:
+            rapid += 1
+            delay = min(60, 2 ** rapid)
+            if rapid >= 3 and session_id:
+                session_id = None
+                last_seq = None
+        log(f"{delay} 秒后重连")
+        await asyncio.sleep(delay)
+
+
+def cmd_daemon(_args) -> int:
+    import asyncio
+    _ensure_dirs()
+    cfg = load_config()
+    app_id, app_secret = decrypt_secret()
+    if not cfg["owner_c2c_openid"] and not cfg["owner_group_openids"]:
+        log("WARN 主人 openid 未配置：私聊将被忽略并记入 "
+            "unknown-senders.log，群友 @ 按受限会话处理")
+    bridge = Bridge(cfg)
+    tm = TokenManager(app_id, app_secret)
+    tm.token()  # 启动先验证凭证可用，失败直接报错退出
+    _write_status("starting")
+    log("daemon 启动")
+    try:
+        asyncio.run(_run_gateway(bridge, tm))
+    except KeyboardInterrupt:
+        _write_status("stopped")
+    return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def daemon_pid():
+    p = DATA / "daemon.pid"
+    if p.exists():
+        try:
+            pid = int(p.read_text().strip())
+            if _pid_alive(pid):
+                return pid
+        except (ValueError, OSError):
+            pass
+    return None
+
+
+def cmd_daemon_start(_args) -> int:
+    _ensure_dirs()
+    pid = daemon_pid()
+    if pid:
+        print(f"ALREADY_RUNNING pid={pid}")
+        return 0
+    run_sh = BASE / "run-qq.sh"
+    logf = open(DATA / "daemon.out", "ab")
+    proc = subprocess.Popen(
+        [str(run_sh), "daemon"], stdout=logf, stderr=logf,
+        start_new_session=True)
+    _atomic_write(DATA / "daemon.pid", f"{proc.pid}\n")
+    print(f"STARTED pid={proc.pid}")
+    return 0
+
+
+def cmd_daemon_stop(_args) -> int:
+    pid = daemon_pid()
+    if not pid:
+        print("NOT_RUNNING")
+        return 0
+    os.kill(pid, 15)
+    print(f"STOPPED pid={pid}")
+    return 0
+
+
+def cmd_health(_args) -> int:
+    _ensure_dirs()
+    cfg = load_config()
+    hb = DATA / "daemon-heartbeat"
+    hb_age = int(time.time() - hb.stat().st_mtime) if hb.exists() else -1
+    status = {}
+    sp = DATA / "daemon-status.json"
+    if sp.exists():
+        try:
+            status = json.loads(sp.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            pass
+    print(json.dumps({
+        "daemon_pid": daemon_pid(),
+        "heartbeat_age_secs": hb_age,
+        "status": status,
+        "pending_count": PendingQueue().count(),
+        "secret_initialized": _secret_path().exists(),
+        "owner_c2c_bound": bool(cfg["owner_c2c_openid"]),
+        "owner_group_bound": len(cfg["owner_group_openids"]),
+        "auto_bind_first_c2c": cfg["auto_bind_first_c2c"],
+    }, ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="QQ 官方机器人桥 v1")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init-secret")
+    sub.add_parser("daemon")
+    sub.add_parser("daemon-start")
+    sub.add_parser("daemon-stop")
+    sub.add_parser("health")
+    sp = sub.add_parser("send")
+    sp.add_argument("--session", choices=["c2c", "group"], required=True)
+    sp.add_argument("--to", required=True, help="user_openid 或 group_openid")
+    sp.add_argument("--msg-id", required=True, help="被回复消息的 msg_id")
+    sp.add_argument("--key", default="", help="幂等键")
+    args = ap.parse_args()
+    return {
+        "init-secret": cmd_init_secret,
+        "daemon": cmd_daemon,
+        "daemon-start": cmd_daemon_start,
+        "daemon-stop": cmd_daemon_stop,
+        "health": cmd_health,
+        "send": cmd_send,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
