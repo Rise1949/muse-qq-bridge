@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
     "guest_cooldown_secs": 60,     # 群友每人冷却
     "guest_daily_limit": 20,       # 群友每人每日上限
     "guest_daily_total_limit": 100,  # 群友全体每日上限（防刷额度）
+    "group_enabled": True,         # 群聊开关；False=仅私聊，群 @ 一律忽略
 }
 
 
@@ -294,6 +295,8 @@ class Gatekeeper:
                 return "owner", ""
             return "ignore", "stranger_c2c"
         # group
+        if not cfg.get("group_enabled", True):
+            return "ignore", "group_disabled"
         if sender_openid in cfg["owner_group_openids"]:
             return "owner", ""
         return "guest", ""

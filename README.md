@@ -1,33 +1,58 @@
-# QQ 官方机器人桥 v1（文字版）
+# Muse QQ 桥 / Muse QQ Bridge
 
-新建独立 QQ 官方机器人 ⇄ 本桥（Muse 云端常驻）⇄ pending 队列 ⇄ hook 唤醒 Muse。
-私聊 + 群聊 @ 都支持。架构与队列格式照微信桥。
+把 Muse 接入 QQ 官方机器人：私聊 + 群聊 @ 都能用，权限分级写死在桥里（主人全权限、群友只能闲聊答疑、陌生人私聊忽略）。桥常驻在 Muse 云端，不需要自己的服务器。
 
-## 目录
+Connect Muse to a QQ official bot: private chat and group @ both work, with permission grading enforced in the bridge (owner has full access, group members can only chat/Q&A, stranger DMs are ignored). The bridge runs on Muse's cloud machine — no server of your own needed.
+
+## 一句话安装 / One-line install
+
+把本仓库链接发给你的 Muse，说一句：**“装这个”**。Muse 会照 [`SKILL.md`](SKILL.md) 的部署说明书自动完成：审查代码 → 建环境跑测试 → **自动创建控制台空间**（录密钥、看状态、改权限）→ 启动桥 → 装消息唤醒与看门狗 → 陪你完成首次绑定和四项实测。你只需在 QQ 开放平台建一个机器人、在控制台录密钥、私聊和群里各发一条测试消息。
+
+Send this repo's link to your Muse and say **"install this"**. Muse follows [`SKILL.md`](SKILL.md) to deploy automatically: audit the code, set up and test, **auto-create a console Space** (secret entry, status, permission settings), start the bridge, install the wake-up hook and watchdog, and walk you through first binding and end-to-end tests. You only create a bot on the QQ open platform, enter the secret in the console, and send one test message in private chat and one in the group.
+
+## 目录 / Layout
+
+- `SKILL.md` — 自动部署说明书（写给 Muse）/ deployment playbook for Muse
 - `code/qqbot.py` — 桥程序（daemon / send / init-secret / health）
-- `data/`（0700）— secret.enc（AES-256-GCM 密文）、.key（解密密钥，与密文分开存）、config.json、状态与日志；文件均 0600
-- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（2 分钟看门狗）、两份 hook 定义草案（enabled=false，未启用）
+- `console/` — 控制台空间规格与后端参考实现 / console Space spec and reference backend
+- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（2 分钟看门狗）、两份 hook 定义草案
 - `tests/test_qqbot.py` — mock 测试（假数据，不连网）
 - `run-qq.sh` — 统一入口（自有 venv）
+- `data/`（部署后生成，0700）— secret.enc（AES-256-GCM 密文）、.key（解密密钥，与密文分开存）、config.json、状态与日志；文件均 0600。**绝不上传 data/ 和 venv/**
 
-## 权限（写死在桥里）
+## 权限 / Permissions
+
 - 主人（config.json 的 owner_c2c_openid / owner_group_openids）：全权限
-- 群友 @：role=guest、restricted=true，只能闲聊答疑；每人冷却 60 秒、每人每日 20 条、全体每日 100 条（config 可调），超限静默丢弃
+- 群友 @：role=guest、restricted=true，只能闲聊答疑；每人冷却 60 秒、每人每日 20 条、全体每日 100 条（config 可调，控制台可改），超限静默丢弃
+- 群聊开关 `group_enabled`：关掉后仅私聊，群 @ 一律忽略（主人群聊也忽略）
 - 陌生人私聊：忽略不入队，只把 openid 记入 data/unknown-senders.log
 - 主人自动绑定默认关闭（auto_bind_first_c2c=false），防陌生人抢绑
 
-## 部署步骤（主对话执行）
-1. 建 venv：`python3 -m venv ~/workspace/qq-bridge/venv && venv/bin/pip install -r requirements.txt`
-2. 凭证初始化：用户在安全入口运行 `run-qq.sh init-secret` 填 AppID/AppSecret（不回显，直接 AES 加密落盘）。不要把密钥发聊天。
-3. 启动 daemon：`run-qq.sh daemon-start`，`run-qq.sh health` 确认 connected。
-4. 首次绑定主人：用户用 QQ 私聊新机器人发一条消息 → 主对话读 data/unknown-senders.log 核对 openid → 填入 data/config.json 的 owner_c2c_openid；再让用户在群里 @ 机器人一次，同样核对 member_openid 填入 owner_group_openids（私聊与群聊是两个 ID 空间，都要填）。重启 daemon 生效（config 启动时加载）。
-5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按两份 .hook.json 草案创建 hook 并启用。
-6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。
+Owner: full access. Group members: restricted chat/Q&A only, with cooldown and daily caps (adjustable in config / console). `group_enabled=false` makes it private-chat only. Stranger DMs are ignored. Owner auto-binding is off by default.
 
-## 已知限制
-- 只文字；图片/文件/语音未做（v2 再加）。
-- 被动回复窗口：单聊/群聊 60 分钟（群主为管理员时群聊每条可回 50 次，单聊 4 次、群聊默认 5 次）；冷启动约 1 分钟在窗口内。主动推送未做（官方限制多、用户可关）。
-- 长文本按 1500 字分段；分段每段占一次被动回复次数，超长回复注意次数上限。
+## 手动安装 / Manual install
+
+1. 建 venv：`python3 -m venv ~/workspace/qq-bridge/venv && venv/bin/pip install -r requirements.txt`，跑测试 `venv/bin/python -m unittest discover tests`
+2. 凭证初始化：`run-qq.sh init-secret` 填 AppID/AppSecret（不回显，直接 AES 加密落盘）。**不要把密钥发聊天。**
+3. 启动 daemon：`run-qq.sh daemon-start`，`run-qq.sh health` 确认 connected。
+4. 首次绑定主人：用 QQ 私聊新机器人发一条消息 → 读 data/unknown-senders.log 核对 openid → 填入 data/config.json 的 owner_c2c_openid；再在群里 @ 机器人一次，核对 member_openid 填入 owner_group_openids（私聊与群聊是两个 ID 空间，都要填）。重启 daemon 生效（config 启动时加载）。
+5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按两份 .hook.json 草案创建 hook 并启用（5 秒查队列唤醒、2 分钟看门狗；本地脚本轮询，无消息零额度）。
+6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。用户在 QQ 里确认收到回复才算装完。
+
+## 安全说明 / Security
+
+- AppSecret 经控制台空间加密暂存、由 Muse 搬运落盘，全程不进聊天、不回显；或用 `init-secret` 本机不回显录入。
+- AppSecret 与解密密钥同机分开存储（均 0600）：防单文件泄露/误发/进备份，不防整机攻破。泄露时在 QQ 开放平台重置 AppSecret 后重新录入。
+- 控制台空间所有 action 主人限定；空间后端沙箱隔离、读不到桥目录，状态/日志由 Muse 搬运，配置改动走暂存由 Muse 执行并重启桥。
+- 新发送者/主人绑定只在主聊天由用户批准，永不在 QQ 内批准。
+
+The AppSecret is entered via the console Space (encrypted staging, moved by Muse) or `init-secret` locally — never sent in chat. Secret and decryption key are stored separately (0600); this protects against a lone file leaking, not full machine compromise. Reset the AppSecret on the QQ open platform if it ever leaks.
+
+## 已知限制 / Limitations
+
+- 只文字；图片/文件/语音未做（v2 再加）。Text only for now.
+- 被动回复窗口：单聊/群聊 60 分钟（单聊每条可回 4 次、群聊默认 5 次、群主管理员 50 次）；冷启动约 1 分钟在窗口内。主动推送未做（官方限制多、用户可关）。
+- 长文本按 1500 字分段；分段每段占一次被动回复次数。
 - 去重为内存 1 小时窗口；daemon 重启后网关重投的旧消息可能重复入队，靠 send 幂等键防重复回复。
-- AppSecret 与解密密钥同机存储：防单文件泄露/误发/进备份，不防整机攻破。泄露时在 QQ 开放平台重置 AppSecret 后重跑 init-secret。
+- 网关连接可能掉线，桥有自动重连 + 2 分钟看门狗；掉线期间的消息 QQ 不一定补投，没回就重发。
 - config.json 改动需重启 daemon 生效。

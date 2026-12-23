@@ -112,6 +112,18 @@ class TestEvents(unittest.TestCase):
         self.assertEqual((e2["role"], e2["restricted"]), ("guest", True))
         self.assertEqual(e2["group_openid"], "GRP1")
 
+    def test_group_disabled_ignores_group_keeps_c2c(self):
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
+                       owner_group_openids=["OWNER_GROUP"],
+                       group_enabled=False)
+        gate = qqbot.Gatekeeper(cfg, clock=self.clock)
+        self.assertEqual(gate.classify("group", "OWNER_GROUP"),
+                         ("ignore", "group_disabled"))
+        self.assertEqual(gate.classify("group", "GUEST1"),
+                         ("ignore", "group_disabled"))
+        self.assertEqual(gate.classify("c2c", "OWNER_C2C"),
+                         ("owner", ""))
+
     def test_dedup_same_msg_id(self):
         self.assertIsNotNone(self.c2c("OWNER_C2C", "dup1"))
         self.assertIsNone(self.c2c("OWNER_C2C", "dup1"))
