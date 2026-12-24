@@ -1,4 +1,4 @@
-# Muse QQ 桥 / Muse QQ Bridge（V1.1）
+# Muse QQ 桥 / Muse QQ Bridge（V1.2）
 
 把 Muse 接入 QQ 官方机器人：私聊 + 群聊 @ 都能用，权限分级写死在桥里（主人全权限、群友只能闲聊答疑、陌生人私聊忽略）。桥常驻在 Muse 云端，不需要自己的服务器，也无需网络代理。
 
@@ -47,6 +47,19 @@ Owner: full access. Group members: restricted chat/Q&A only, with cooldown and d
 - 新发送者/主人绑定只在主聊天由用户批准，永不在 QQ 内批准。
 
 The AppSecret is entered via the console Space (encrypted staging, moved by Muse) or `init-secret` locally — never sent in chat. Secret and decryption key are stored separately (0600); this protects against a lone file leaking, not full machine compromise. Reset the AppSecret on the QQ open platform if it ever leaks.
+
+## 图片识图故障排查 / Image troubleshooting（V1.2 实测结论）
+
+图片没被看到时，按下面顺序对（均为 2026-12-24 实测）：
+
+1. **发法**：图和 @ 必须在同一条消息里，或引用图片消息再 @ 机器人。先发图、再单独 @ 问是两条消息，发图那条没 @ 只会被当群聊上下文存文字，图不会下载，机器人看不到。
+2. **全量群消息档吞 @**：开放平台「群聊消息」选「获取群内全部消息」后，@ 机器人的消息也只以 `GROUP_MESSAGE_CREATE` 到达，不再单独发 `GROUP_AT_MESSAGE_CREATE`。桥靠 `mentions[].is_you/bot` 标记（辅以正文 `<@机器人id>`）识别 @ 并正常入队，非 @ 的只记最近 50 条上下文、不回复不唤醒。若 @ 消息只出现在群上下文里没入队，就是这一步没识别。
+3. **引用图片的附件位置**：被引图片的 attachments 在 `msg_elements` 的嵌套层里（引用元素 message_type=103，还可能走 `parallel_message` 或图片卡片 `ark_data.fields.preview`），只扫顶层一层会漏。桥已改为递归提取，附件 URL 兼容 `url/download_url/file_url/media_url`。
+4. **图片 CDN 下不下来**：QQ 图片域名 `multimedia.nt.qq.com.cn` 从 Muse 云端 shell 出口不可达（代理 CONNECT 后挂起、直连超时；同出口 `api.sgroup.qq.com` 正常），QQ 官方也没有带 access_token 的附件下载接口，附件 URL 本身就是下载地址。`browser.open` 是文本抓取，拿不到图片二进制；hook worker 里也没有实时浏览器 `browser.browse`。这三条路都实测不通，不要再试。
+5. **解决办法（主聊天接力）**：本地下载失败时入队消息改带 `image_urls` 签名链接，worker 不在 QQ 回复失败，在 summary 里附【待主聊天接力看图】块；主聊天用实时浏览器 `browser.browse` 打开图片看描述和图中文字，再用 `run-qq.sh send` 被动回复原消息。首次打开该域名会弹审核卡，选「始终允许」后不再弹。签名链接只出现在内部 summary 和浏览器任务里，不写日志、不外发、不贴进回复。本地下载若将来恢复（出口放行），自动走本地读图，接力自然退役。
+6. **群友发图**：可以，识别与接力同主人；冷却 60 秒/人、每人每日 20 条、全体每日 100 条照旧计入，回复按 guest 受限规矩（只闲聊答疑、不透露私人信息）。陌生人私聊的图片不下载。
+
+Image troubleshooting (verified 2026-12-24): (1) The image and the @ must be in the same message, or quote the image message and @ the bot — sending an image first and @-ing in a separate message does not work. (2) Under the "all group messages" permission, @ messages arrive only as `GROUP_MESSAGE_CREATE`; the bridge detects @ via `mentions[].is_you/bot` and queues them, while non-@ messages are context only. (3) Quoted-image attachments live in nested `msg_elements` (also `parallel_message` / ark preview) and are extracted recursively. (4) QQ's image CDN `multimedia.nt.qq.com.cn` is unreachable from the Muse cloud shell egress, there is no official token-based download API, `browser.open` text fetching cannot read image binaries, and the hook worker has no live browser. (5) Fix: on download failure the queued message carries signed `image_urls`; the worker hands a relay block to the main chat, which views the image with the live browser (`browser.browse`) and replies via `run-qq.sh send`. Choose "always allow" on the first approval card for that domain to stop future prompts. Signed links stay in the internal summary/browser task only — never logged or shared. If local download recovers, local reading resumes automatically. (6) Guests may send images under the same rate limits and restrictions; stranger DM images are not downloaded.
 
 ## 已知限制 / Limitations
 
