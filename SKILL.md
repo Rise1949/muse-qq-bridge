@@ -74,7 +74,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 2. **全量档吞 @**：「获取群内全部消息」档下 @ 只走 `GROUP_MESSAGE_CREATE`，桥靠 `mentions[].is_you/bot` 识别 @ 入队，非 @ 只记上下文。@ 只进上下文没入队就是识别漏了，查 bridge.log 的 EVENT_STRUCT（只含结构不含正文/链接）。
 3. **引用附件嵌套**：被引图片 attachments 在 `msg_elements` 嵌套层（或 parallel_message / ark preview），桥递归提取；只扫一层会漏。
 4. **CDN 不可达**：`multimedia.nt.qq.com.cn` 从云端 shell 出口代理/直连都超时，官方无带 token 下载接口；`browser.open` 文本抓取拿不到图片，hook worker 无 `browser.browse`。三条路实测不通，别重试。
-5. **解决办法**：下载失败入队 `image_urls`，worker summary 附【待主聊天接力看图】块，主聊天用实时浏览器 `browser.browse` 看图后 `run-qq.sh send` 被动回复；首次审核卡选「始终允许」该域名后不再弹。签名链接不写日志、不外发。本地下载恢复则自动本地读图。
+5. **解决办法**：下载失败入队 `image_urls`，worker summary 附【待主聊天接力看图】块，主聊天用实时浏览器 `browser.browse` 看图后 `run-qq.sh send` 被动回复；首次打开图片域名会弹审核卡：已有的 `qq.com` 长期网络放行（含 `**.qq.com`）覆盖不到 `multimedia.nt.qq.com.cn`（属 `qq.com.cn`），需单独批准；选「始终允许」后不再弹，临时允许约 24 小时过期会再弹。签名链接不写日志、不外发。本地下载恢复则自动本地读图。
 6. 群友可发图，限额与 guest 受限规矩照旧；陌生人私聊图不下载。
 
 ## 已知限制
