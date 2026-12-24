@@ -70,7 +70,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 用户说 QQ 里发图机器人看不到时，按此排查（2026-12-24 实测）：
 
-1. **发法**：图和 @ 必须同一条，或引用图片消息再 @。先发图再单独 @ 是两条消息，图不会下载。先确认发法再查代码。
+1. **发法**：私聊直接发图即可，不用引用、不用 @。群聊才需要图和 @ 同一条，或引用图片消息再 @；群里先发图再单独 @ 是两条消息，发图那条没 @ 只进群聊上下文、图不会下载。先确认发法再查代码。
 2. **全量档吞 @**：「获取群内全部消息」档下 @ 只走 `GROUP_MESSAGE_CREATE`，桥靠 `mentions[].is_you/bot` 识别 @ 入队，非 @ 只记上下文。@ 只进上下文没入队就是识别漏了，查 bridge.log 的 EVENT_STRUCT（只含结构不含正文/链接）。
 3. **引用附件嵌套**：被引图片 attachments 在 `msg_elements` 嵌套层（或 parallel_message / ark preview），桥递归提取；只扫一层会漏。
 4. **CDN 不可达**：`multimedia.nt.qq.com.cn` 从云端 shell 出口代理/直连都超时，官方无带 token 下载接口；`browser.open` 文本抓取拿不到图片，hook worker 无 `browser.browse`。三条路实测不通，别重试。
