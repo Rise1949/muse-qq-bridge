@@ -433,6 +433,11 @@ class TestImages(unittest.TestCase):
             raise OSError("down")
         self.assertEqual(qqbot.download_image_detailed(
             "https://x/a", fetcher=boom)[1], "fetch_error")
+        def classified(url):
+            raise qqbot.ImageFetchError("proxy:read_timeout,direct:connect_timeout")
+        self.assertEqual(qqbot.download_image_detailed(
+            "https://x/a?rkey=secret", fetcher=classified)[1],
+            "proxy:read_timeout,direct:connect_timeout")
 
     def test_cleanup_age_and_count(self):
         d = Path(TMP) / "images-cleanup"

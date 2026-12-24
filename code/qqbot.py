@@ -640,17 +640,62 @@ def sniff_image_ext(blob: bytes) -> str:
     return ""
 
 
-def _fetch_image_bytes(url: str, limit: int) -> bytes:
-    """下载图片字节。QQ CDN 在云端 shell 常拉不到（代理/直连都可能挂），
-    两种方式各试一次、单次 10 秒；都失败抛最后一个异常，上层把链接
-    入队让 worker 用浏览器打开看图兜底。"""
+class ImageFetchError(Exception):
+    """图片下载失败，reason 只含分类/状态码，绝不带 URL。"""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _classify_fetch_error(e) -> str:
+    """把 requests 异常归类为可记日志的短码（不含 URL/主机细节）。"""
     import requests
-    last_exc = None
-    for trust_env in (True, False):
+    resp = getattr(e, "response", None)
+    if resp is not None and getattr(resp, "status_code", None):
+        return f"http_{resp.status_code}"
+    name = type(e).__name__
+    text = str(e).lower()
+    if "proxy" in name.lower() or "proxy" in text:
+        return "proxy_error"
+    if "ssl" in name.lower() or "ssl" in text or "certificate" in text:
+        return "tls_error"
+    if "nameresolution" in text or "name or service" in text or "getaddrinfo" in text:
+        return "dns_error"
+    if isinstance(e, requests.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(e, requests.ReadTimeout):
+        return "read_timeout"
+    if isinstance(e, requests.Timeout):
+        return "timeout"
+    if isinstance(e, requests.ConnectionError):
+        return "connect_error"
+    return "fetch_error"
+
+
+def _fetch_image_bytes(url: str, limit: int) -> bytes:
+    """下载图片字节。实测 QQ CDN（multimedia.nt.qq.com.cn）从云端
+    shell 出口不可达：代理 CONNECT 成功但 TLS 握手后挂起、直连超时，
+    api.sgroup.qq.com 却正常——是出口对该域名的限制，不是签名/请求头
+    问题（官方也无带 token 的附件下载接口，附件 url 即下载地址）。
+    仍保留代理+直连各试一次（换环境可能通），单次 6/4 秒避免白等
+    20 秒；都失败抛 ImageFetchError（分类原因），上层把链接入队让
+    worker 用 browser.open 看图兜底（浏览器抓取走另一条出口，能到
+    该 CDN）。"""
+    import requests
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/126.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8",
+        "Referer": "https://q.qq.com/",
+    }
+    reasons = []
+    for trust_env, timeout in ((True, 6), (False, 4)):
         sess = requests.Session()
         sess.trust_env = trust_env
         try:
-            with sess.get(url, timeout=10, stream=True) as resp:
+            with sess.get(url, timeout=timeout, stream=True,
+                          headers=headers) as resp:
                 resp.raise_for_status()
                 declared = resp.headers.get("Content-Length")
                 if declared and int(declared) > limit:
@@ -665,14 +710,16 @@ def _fetch_image_bytes(url: str, limit: int) -> bytes:
         except ValueError:
             raise
         except Exception as e:
-            last_exc = e
-    raise last_exc
+            reasons.append(("proxy" if trust_env else "direct")
+                           + ":" + _classify_fetch_error(e))
+    raise ImageFetchError(",".join(reasons))
 
 
 def download_image_detailed(url: str, fetcher=None, clock=time.time,
                             image_dir=None):
     """同 download_image，但返回 (路径或 None, 失败原因分类)。
-    原因只记分类（bad_scheme/too_large/bad_format/fetch_error/empty），
+    原因只记分类（bad_scheme/too_large/bad_format/empty，或
+    proxy:connect_timeout,direct:timeout 这类分路分类），
     不带 URL，供日志排查。"""
     if not url.startswith(("https://", "http://")):
         return None, "bad_scheme"
@@ -681,8 +728,10 @@ def download_image_detailed(url: str, fetcher=None, clock=time.time,
         blob = fetch(url)
     except ValueError:
         return None, "too_large"
-    except Exception:
-        return None, "fetch_error"
+    except ImageFetchError as e:
+        return None, e.reason
+    except Exception as e:
+        return None, _classify_fetch_error(e)
     if not blob:
         return None, "empty"
     if len(blob) > MAX_IMAGE_BYTES:
