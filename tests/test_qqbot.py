@@ -371,6 +371,7 @@ class TestImages(unittest.TestCase):
         self.assertIsNotNone(e)
         self.assertEqual(e["images"], [])
         self.assertIn("下载失败", e["content"])
+        self.assertEqual(e["image_urls"], ["https://x/4.png"])
 
     def test_group_message_at_bot_queued_with_quoted_image(self):
         # 开「全部消息」后 @ 可能只以 GROUP_MESSAGE_CREATE 到达，

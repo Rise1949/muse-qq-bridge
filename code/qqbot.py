@@ -641,19 +641,32 @@ def sniff_image_ext(blob: bytes) -> str:
 
 
 def _fetch_image_bytes(url: str, limit: int) -> bytes:
+    """下载图片字节。QQ CDN 在云端 shell 常拉不到（代理/直连都可能挂），
+    两种方式各试一次、单次 10 秒；都失败抛最后一个异常，上层把链接
+    入队让 worker 用浏览器打开看图兜底。"""
     import requests
-    with requests.get(url, timeout=20, stream=True) as resp:
-        resp.raise_for_status()
-        declared = resp.headers.get("Content-Length")
-        if declared and int(declared) > limit:
-            raise ValueError("image too large")
-        chunks, total = [], 0
-        for chunk in resp.iter_content(65536):
-            total += len(chunk)
-            if total > limit:
-                raise ValueError("image too large")
-            chunks.append(chunk)
-        return b"".join(chunks)
+    last_exc = None
+    for trust_env in (True, False):
+        sess = requests.Session()
+        sess.trust_env = trust_env
+        try:
+            with sess.get(url, timeout=10, stream=True) as resp:
+                resp.raise_for_status()
+                declared = resp.headers.get("Content-Length")
+                if declared and int(declared) > limit:
+                    raise ValueError("image too large")
+                chunks, total = [], 0
+                for chunk in resp.iter_content(65536):
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError("image too large")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except ValueError:
+            raise
+        except Exception as e:
+            last_exc = e
+    raise last_exc
 
 
 def download_image_detailed(url: str, fetcher=None, clock=time.time,
@@ -818,7 +831,7 @@ class Bridge:
         self._seen[msg_id] = now
         # 图片附件：权限/限流通过后才下载（陌生人、超限群友不落盘）。
         # 群友图片消息与文字同样计入上面的冷却/每日上限。
-        images, img_failed = [], 0
+        images, image_urls, img_failed = [], [], 0
         atts = extract_image_attachments(data)
         if atts:
             log(f"IMG_FOUND count={len(atts)}")
@@ -829,11 +842,13 @@ class Bridge:
                 images.append(p)
             else:
                 img_failed += 1
+                image_urls.append(att["url"])  # 兜底：worker 浏览器打开看图
                 log(f"IMG_FAIL reason={why}")
         if images and not content:
             content = "[图片]"
         if img_failed:
-            note = f"[有 {img_failed} 张图片下载失败或格式/大小不支持]"
+            note = (f"[有 {img_failed} 张图片本地下载失败，"
+                    "链接在 image_urls 里，用浏览器打开看图]")
             content = f"{content}\n{note}" if content else note
         if session_type == "group":
             ctx = recent_group_context(group_openid)
@@ -850,6 +865,7 @@ class Bridge:
             "role": role,
             "restricted": role == "guest",
             "images": images,  # 本地绝对路径列表，worker 用 muse.read 看图
+            "image_urls": image_urls,  # 下载失败兜底链接（带签名，勿外发）
         }
         n = self.queue.append(entry)
         log(f"QUEUED {session_type} role={role} pending={n} "
