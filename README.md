@@ -6,9 +6,9 @@ Connect Muse to a QQ official bot: private chat and group @ both work, with perm
 
 ## 一句话安装 / One-line install
 
-把本仓库链接发给你的 Muse，说一句：**“装这个”**。Muse 会照 [`SKILL.md`](SKILL.md) 的部署说明书自动完成：审查代码 → 建环境跑测试 → **自动创建控制台空间**（录密钥、看状态、改权限）→ 启动桥 → 装消息唤醒与看门狗 → 陪你完成首次绑定和四项实测。你只需在 QQ 开放平台建一个机器人、在控制台录密钥、私聊和群里各发一条测试消息。
+把本仓库链接发给你的 Muse，说一句：**“装这个”**。Muse 会照 [`SKILL.md`](SKILL.md) 的部署说明书自动完成：审查代码 → 建环境跑测试 → **按你选择创建控制台空间**（可选；录密钥、看状态、改权限，不建则密钥走安全录入、设置在主聊天改）→ 启动桥 → 装消息唤醒与看门狗 → 陪你完成首次绑定和四项实测。你只需在 QQ 开放平台建一个机器人、录密钥、私聊和群里各发一条测试消息。
 
-Send this repo's link to your Muse and say **"install this"**. Muse follows [`SKILL.md`](SKILL.md) to deploy automatically: audit the code, set up and test, **auto-create a console Space** (secret entry, status, permission settings), start the bridge, install the wake-up hook and watchdog, and walk you through first binding and end-to-end tests. You only create a bot on the QQ open platform, enter the secret in the console, and send one test message in private chat and one in the group.
+Send this repo's link to your Muse and say **"install this"**. Muse follows [`SKILL.md`](SKILL.md) to deploy automatically: audit the code, set up and test, **optionally create a console Space** (secret entry, status, permission settings; skip it and use secure secret entry + main-chat settings instead), start the bridge, install the wake-up hook and watchdog, and walk you through first binding and end-to-end tests. You only create a bot on the QQ open platform, enter the secret, and send one test message in private chat and one in the group.
 
 ## 目录 / Layout
 
@@ -41,12 +41,12 @@ Owner: full access. Group members: restricted chat/Q&A only, with cooldown and d
 
 ## 安全说明 / Security
 
-- AppSecret 经控制台空间加密暂存、由 Muse 搬运落盘，全程不进聊天、不回显；或用 `init-secret` 本机不回显录入。
+- AppSecret 经控制台空间（可选）加密暂存、由 Muse 搬运落盘，或走 Muse 安全录入 / `init-secret` 本机不回显录入，全程不进聊天、不回显。识图开关：`image_enabled`（默认开，关=不下载不接力）、`guest_image_enabled`（默认开，关=仅主人识图），控制台或主聊天可改。
 - AppSecret 与解密密钥同机分开存储（均 0600）：防单文件泄露/误发/进备份，不防整机攻破。泄露时在 QQ 开放平台重置 AppSecret 后重新录入。
 - 控制台空间所有 action 主人限定；空间后端沙箱隔离、读不到桥目录，状态/日志由 Muse 搬运，配置改动走暂存由 Muse 执行并重启桥。
 - 新发送者/主人绑定只在主聊天由用户批准，永不在 QQ 内批准。
 
-The AppSecret is entered via the console Space (encrypted staging, moved by Muse) or `init-secret` locally — never sent in chat. Secret and decryption key are stored separately (0600); this protects against a lone file leaking, not full machine compromise. Reset the AppSecret on the QQ open platform if it ever leaks.
+The AppSecret is entered via the optional console Space (encrypted staging, moved by Muse), Muse's secure entry flow, or `init-secret` locally — never sent in chat. Secret and decryption key are stored separately (0600); this protects against a lone file leaking, not full machine compromise. Reset the AppSecret on the QQ open platform if it ever leaks.
 
 ## 图片识图故障排查 / Image troubleshooting（V1.2 实测结论）
 

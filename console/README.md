@@ -1,6 +1,6 @@
 # QQ 桥控制台空间 — 规格说明
 
-部署时由 Muse 按本规格自动创建「QQ桥控制台」空间，用户在这里录密钥、看状态、改权限设置。参考实现见 `space-backend.example.js`（伪代码级，需按 Muse 空间 API 调整存储与 action 注册方式）。
+控制台空间是可选的：部署时 Muse 先问用户是否创建（说明用途：录密钥、看状态、改开关；代价：多一个空间，设置改动需 Muse 执行重启才生效）。用户选要才按本规格创建「QQ桥控制台」空间；选不要则跳过空间，密钥走 Muse 安全录入流程，设置在主聊天改，状态问 Muse 查。参考实现见 `space-backend.example.js`（伪代码级，需按 Muse 空间 API 调整存储与 action 注册方式）。
 
 ## 为什么需要暂存搬运
 
@@ -11,9 +11,9 @@
 
 ## 四个区
 
-1. **状态**：桥连接状态（connected/error）、主人私聊/群聊绑定情况、pending 队列积压数、最近掉线次数与时间、数据更新时间。手动点刷新时由 Muse 搬运新数据进来。
+1. **状态**：桥连接状态（connected/error）、主人私聊/群聊绑定情况、pending 队列积压数、最近掉线次数与时间、今日识图次数、最近一次识图结果、数据更新时间。手动点刷新时由 Muse 搬运新数据进来。
 2. **密钥录入/更换**：AppID + AppSecret 表单。提交后后端用 AES-256-GCM 加密（与桥 `code/qqbot.py` 的 `init-secret` 格式兼容：随机 32 字节密钥、12 字节 nonce、AAD 为 `qq-bridge-v1`，明文为 JSON `{"app_id","app_secret"}`，密文文件为 JSON `{"v":1,"nonce":base64,"ciphertext":base64}`），暂存 `secretEnc` 原文与解密密钥的 base64、保存时间。**只存密文，不存明文，永不回显**；已有未搬运暂存时覆盖需二次确认。页面只显示“已暂存/已搬运”状态。
-3. **权限设置**：群聊开关（开=私聊+群聊；关=仅私聊，群 @ 一律忽略）、群友冷却秒数、群友每人每日上限、全体每日上限。保存后暂存待 Muse 取走，写入桥 `data/config.json` 并重启 daemon 生效。页面注明“保存后回主聊天告诉 Muse 一声”。
+3. **权限设置**：群聊开关（开=私聊+群聊；关=仅私聊，群 @ 一律忽略）、恢复提醒开关、图片识图组（允许识图开关默认开，关=图片不下载不接力只文字提示；群友可发图开关默认开，关=仅主人识图）、群友冷却秒数、群友每人每日上限、全体每日上限。saveSettings 暂存字段含 imageEnabled/guestImageEnabled，对应桥 config 的 image_enabled/guest_image_enabled。保存后暂存待 Muse 取走，写入桥 `data/config.json` 并重启 daemon 生效。页面注明“保存后回主聊天告诉 Muse 一声”。
 4. **最近日志**：桥日志最近几十行（Muse 搬运），不含密钥、token、消息正文。
 
 ## Actions（全部主人限定 isOwner，非主人一律拒绝）
@@ -24,10 +24,10 @@
 | `saveSecret` | 页面提交 | 加密暂存 AppID/AppSecret（覆盖未搬运暂存需 `confirmOverwrite`） |
 | `getStagedSecret` | Muse | 取暂存的 secretEnc / keyBase64 / savedAt |
 | `clearStagedSecret` | Muse | 搬运完成后清除暂存 |
-| `saveSettings` | 页面提交 | 暂存权限设置改动（群聊开关、冷却、上限） |
+| `saveSettings` | 页面提交 | 暂存权限设置改动（群聊/恢复提醒/识图开关、冷却、上限；识图字段 imageEnabled/guestImageEnabled） |
 | `getStagedSettings` | Muse | 取暂存设置 |
 | `clearStagedSettings` | Muse | 执行完成后清除暂存 |
-| `pushStatus` | Muse | 写入桥状态与最近日志供页面展示 |
+| `pushStatus` | Muse | 写入桥状态与最近日志供页面展示（含 settings.imageEnabled/guestImageEnabled、status.imageTodayCount/imageLastResult） |
 
 ## 安全要求
 

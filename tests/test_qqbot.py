@@ -396,6 +396,49 @@ class TestImages(unittest.TestCase):
             "group_openid": "GRP1",
             "author": {"member_openid": "SOMEONE"}}))
 
+    def test_image_disabled_no_download_no_relay(self):
+        calls = []
+        self.bridge.cfg["image_enabled"] = False
+        self.bridge._image_fetcher = lambda u: calls.append(u) or PNG
+        e = self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img-off", "content": "看看",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/off.png",
+                             "content_type": "image/png"}]})
+        self.assertEqual(calls, [])
+        self.assertEqual(e["images"], [])
+        self.assertEqual(e["image_urls"], [])
+        self.assertIn("识图未开启", e["content"])
+
+    def test_guest_image_disabled_owner_still_works(self):
+        self.bridge.cfg["guest_image_enabled"] = False
+        e = self.bridge.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": "img-guest-off", "content": "@Muse 这是啥",
+            "group_openid": "GRP1",
+            "author": {"member_openid": "GUEST_IMG2"},
+            "attachments": [{"url": "https://x/g.png",
+                             "content_type": "image/png"}]})
+        self.assertEqual(e["images"], [])
+        self.assertEqual(e["image_urls"], [])
+        self.assertIn("识图未开启", e["content"])
+        e2 = self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img-owner-on", "content": "看看",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/o.png",
+                             "content_type": "image/png"}]})
+        self.assertEqual(len(e2["images"]), 1)
+
+    def test_image_stats_counted(self):
+        (qqbot.DATA / "image-stats.json").unlink(missing_ok=True)
+        self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img-stats", "content": "",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/s.png",
+                             "content_type": "image/png"}]})
+        st = qqbot.image_stats_today(clock=self.clock)
+        self.assertEqual(st["count"], 1)
+        self.assertEqual(st["last_result"], "本地下载成功")
+
     def test_mentions_bot_variants(self):
         self.assertTrue(qqbot.mentions_bot(
             {"mentions": [{"id": "X", "is_you": True}]}, ""))

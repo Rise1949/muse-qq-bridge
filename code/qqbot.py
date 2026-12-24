@@ -64,6 +64,8 @@ DEFAULT_CONFIG = {
     "guest_daily_total_limit": 100,  # 群友全体每日上限（防刷额度）
     "group_enabled": True,         # 群聊开关；False=仅私聊，群 @ 一律忽略
     "recovery_notice_enabled": True,  # 断线恢复后主动提醒主人开关
+    "image_enabled": True,         # 图片识图总开关；False=不下载不接力
+    "guest_image_enabled": True,   # 群友可发图开关；False=仅主人识图
 }
 
 
@@ -120,6 +122,42 @@ def save_config(cfg: dict):
     _ensure_dirs()
     _atomic_write(DATA / "config.json",
                   json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+
+
+def record_image_stats(count: int, result: str, clock=time.time):
+    """识图计数落 data/image-stats.json（0600），按日清零。"""
+    if count <= 0:
+        return
+    _ensure_dirs()
+    today = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    stats = {"date": today, "count": 0, "last_result": "", "last_at": 0}
+    sp = DATA / "image-stats.json"
+    if sp.exists():
+        try:
+            old = json.loads(sp.read_text(encoding="utf-8"))
+            if old.get("date") == today:
+                stats.update(old)
+        except (ValueError, OSError):
+            pass
+    stats["count"] = int(stats.get("count", 0)) + count
+    stats["last_result"] = result
+    stats["last_at"] = int(clock())
+    _atomic_write(sp, json.dumps(stats, ensure_ascii=False) + "\n")
+
+
+def image_stats_today(clock=time.time) -> dict:
+    today = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    sp = DATA / "image-stats.json"
+    if sp.exists():
+        try:
+            st = json.loads(sp.read_text(encoding="utf-8"))
+            if st.get("date") == today:
+                return {"date": today, "count": int(st.get("count", 0)),
+                        "last_result": st.get("last_result", ""),
+                        "last_at": int(st.get("last_at", 0))}
+        except (ValueError, OSError):
+            pass
+    return {"date": today, "count": 0, "last_result": "", "last_at": 0}
 
 
 # ---------------------------------------------------------------- 密钥加密
@@ -884,6 +922,13 @@ class Bridge:
         atts = extract_image_attachments(data)
         if atts:
             log(f"IMG_FOUND count={len(atts)}")
+        image_allowed = bool(self.cfg.get("image_enabled", True)) and (
+            role != "guest" or bool(self.cfg.get("guest_image_enabled", True)))
+        if atts and not image_allowed:
+            note = (f"[有 {len(atts[:MAX_IMAGES_PER_MSG])} 张图片，"
+                    "但识图未开启，未下载未接力；请文字回复提示识图未开启]")
+            content = f"{content}\n{note}" if content else note
+            atts = []
         for att in atts[:MAX_IMAGES_PER_MSG]:
             p, why = download_image_detailed(
                 att["url"], fetcher=self._image_fetcher, clock=self._clock)
@@ -893,6 +938,12 @@ class Bridge:
                 img_failed += 1
                 image_urls.append(att["url"])  # 兜底：worker 浏览器打开看图
                 log(f"IMG_FAIL reason={why}")
+        if images or image_urls:
+            record_image_stats(
+                len(images) + len(image_urls),
+                "本地下载成功" if images and not image_urls else
+                "接力看图" if image_urls and not images else
+                "本地下载+接力看图", clock=self._clock)
         if images and not content:
             content = "[图片]"
         if img_failed:
@@ -1292,6 +1343,9 @@ def cmd_health(_args) -> int:
         "owner_c2c_bound": bool(cfg["owner_c2c_openid"]),
         "owner_group_bound": len(cfg["owner_group_openids"]),
         "auto_bind_first_c2c": cfg["auto_bind_first_c2c"],
+        "image_enabled": bool(cfg.get("image_enabled", True)),
+        "guest_image_enabled": bool(cfg.get("guest_image_enabled", True)),
+        "image_stats_today": image_stats_today(),
         "images_stored": (len([p for p in IMAGE_DIR.iterdir() if p.is_file()])
                           if IMAGE_DIR.is_dir() else 0),
     }, ensure_ascii=False))

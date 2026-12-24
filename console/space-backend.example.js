@@ -84,8 +84,10 @@ const actions = {
   },
 
   // 页面保存权限设置：暂存待 Muse 取走写 config 并重启桥
-  async saveSettings(ctx, { groupEnabled, guestCooldownSecs,
-                            guestDailyLimit, guestDailyTotalLimit }) {
+  async saveSettings(ctx, { groupEnabled, recoveryNoticeEnabled,
+                            imageEnabled, guestImageEnabled,
+                            guestCooldownSecs, guestDailyLimit,
+                            guestDailyTotalLimit }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
       const n = Number(v);
@@ -96,6 +98,9 @@ const actions = {
     };
     const settings = {
       group_enabled: !!groupEnabled,
+      recovery_notice_enabled: recoveryNoticeEnabled !== false,
+      image_enabled: imageEnabled !== false,
+      guest_image_enabled: guestImageEnabled !== false,
       guest_cooldown_secs: num(guestCooldownSecs, 0, 3600, "冷却秒数"),
       guest_daily_limit: num(guestDailyLimit, 1, 10000, "每人每日上限"),
       guest_daily_total_limit:
@@ -122,10 +127,14 @@ const actions = {
 
   // Muse 把桥状态与最近日志搬运进来供页面展示（手动刷新，不轮询）
   // payload 不得含密钥、token、消息正文、openid 全量
-  async pushStatus(ctx, { health, bound, pending, recentDrops, logTail }) {
+  async pushStatus(ctx, { health, bound, pending, recentDrops, logTail,
+                          settings, imageTodayCount, imageLastResult }) {
     requireOwner(ctx);
+    if (settings) await store.set("settings", settings);
     await store.set("status", {
       health, bound, pending, recentDrops,
+      imageTodayCount: Number(imageTodayCount) || 0,
+      imageLastResult: imageLastResult || "",
       logTail: Array.isArray(logTail) ? logTail.slice(-50) : [],
       updatedAt: new Date().toISOString(),
     });
