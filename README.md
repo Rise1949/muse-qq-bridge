@@ -53,7 +53,7 @@ The AppSecret is entered via the console Space (encrypted staging, moved by Muse
 - 图片识图：私聊发图、群里 @ 带图、引用图片消息 @ 机器人，桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。文件/语音未做。
 - Image understanding: send an image in private chat, @ the bot with an image in a group, or quote an image message and @ the bot. Images are downloaded to local data/images/ (0700/0600, max 10MB each, jpg/png/gif/webp only, up to 4 per message, auto-cleaned after 7 days / 200 files); queued messages carry local `images` paths for the worker to read. Guests may send images too, under the same restrictions and rate limits as text. Files/voice are not supported.
 - 被动回复窗口：单聊/群聊 60 分钟（单聊每条可回 4 次、群聊默认 5 次、群主管理员 50 次）；冷启动约 1 分钟在窗口内。
-- 群消息权限：在 QQ 开放平台把「群聊消息」设为获取群内全部消息后，非 @ 消息只存最近 50 条上下文、不回复不唤醒，有人 @ 时附带最近 10 条，机器人能接上话题；保持默认档则只收到 @ 消息。
+- 群消息权限：在 QQ 开放平台把「群聊消息」设为获取群内全部消息后，非 @ 消息只存最近 50 条上下文、不回复不唤醒，有人 @ 时附带最近 10 条，机器人能接上话题（全部消息档下 @ 也走 GROUP_MESSAGE_CREATE，桥靠机器人自身 id 识别 @ 并正常入队）；保持默认档则只收到 @ 消息。
 - 恢复提醒：断线恢复且消息可能丢失时主动私聊主人，控制台可关。
 - Passive-reply window: 60 minutes. With the "all group messages" permission on the QQ open platform, non-@ messages are kept as recent context only (no reply, no wake-up); the last 10 are attached when someone @s the bot. A recovery notice DMs the owner after an outage that may have dropped messages (toggleable in the console).
 - 长文本按 1500 字分段；分段每段占一次被动回复次数。

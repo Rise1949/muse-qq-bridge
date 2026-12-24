@@ -372,6 +372,67 @@ class TestImages(unittest.TestCase):
         self.assertEqual(e["images"], [])
         self.assertIn("下载失败", e["content"])
 
+    def test_group_message_at_bot_queued_with_quoted_image(self):
+        # 开「全部消息」后 @ 可能只以 GROUP_MESSAGE_CREATE 到达，
+        # 靠正文 <@机器人id> 识别，不能被上下文分支吞掉
+        self.bridge.bot_openid = "BOTID123"
+        e = self.bridge.handle_event("GROUP_MESSAGE_CREATE", {
+            "id": "gm1", "content": "<@BOTID123> 评价一下",
+            "group_openid": "GRP1",
+            "author": {"member_openid": "OWNER_GROUP"},
+            "msg_elements": [{"message_type": 103, "attachments": [{
+                "url": "https://x/q.jpg", "content_type": "image/jpeg"}]}]})
+        self.assertIsNotNone(e)
+        self.assertEqual(e["role"], "owner")
+        self.assertEqual(len(e["images"]), 1)
+        # 非 @ 的全部消息：只记上下文不入队
+        self.assertIsNone(self.bridge.handle_event("GROUP_MESSAGE_CREATE", {
+            "id": "gm2", "content": "群友闲聊", "group_openid": "GRP1",
+            "author": {"member_openid": "SOMEONE"}}))
+        # @ 别人不是 @ 机器人
+        self.assertIsNone(self.bridge.handle_event("GROUP_MESSAGE_CREATE", {
+            "id": "gm3", "content": "<@OTHERUSER> 不是",
+            "group_openid": "GRP1",
+            "author": {"member_openid": "SOMEONE"}}))
+
+    def test_mentions_bot_variants(self):
+        self.assertTrue(qqbot.mentions_bot(
+            {"mentions": [{"id": "X", "is_you": True}]}, ""))
+        self.assertTrue(qqbot.mentions_bot(
+            {"mentions": [{"member_openid": "BOT1"}]}, "BOT1"))
+        self.assertTrue(qqbot.mentions_bot(
+            {"content": "<@BOT1> hi"}, "BOT1"))
+        self.assertFalse(qqbot.mentions_bot(
+            {"content": "<@OTHER> hi"}, "BOT1"))
+        self.assertFalse(qqbot.mentions_bot({"content": "hi"}, ""))
+
+    def test_event_structure_summary_is_safe(self):
+        s = qqbot.event_structure_summary("GROUP_MESSAGE_CREATE", {
+            "id": "SECRET_ID", "content": "<@BOT1> 私密正文",
+            "author": {"member_openid": "OPENID_FULL_VALUE"},
+            "mentions": [{"id": "BOT1", "is_you": True}],
+            "msg_elements": [{"message_type": 103, "attachments": [{
+                "url": "https://x/secret.jpg?rkey=abc",
+                "content_type": "image/jpeg"}]}],
+            "ext": ["auth_token=TOKEN_SECRET"]})
+        for leak in ("私密正文", "OPENID_FULL_VALUE", "secret.jpg",
+                     "rkey", "TOKEN_SECRET", "BOT1"):
+            self.assertNotIn(leak, s)
+        self.assertIn("image/jpeg", s)
+        self.assertIn('"content_mentions": 1', s)
+
+    def test_download_failure_reasons(self):
+        self.assertEqual(qqbot.download_image_detailed(
+            "file:///etc/passwd", fetcher=lambda u: PNG)[1], "bad_scheme")
+        self.assertEqual(qqbot.download_image_detailed(
+            "https://x/a", fetcher=lambda u: b"hello")[1], "bad_format")
+        self.assertEqual(qqbot.download_image_detailed(
+            "https://x/a", fetcher=lambda u: b"")[1], "empty")
+        def boom(url):
+            raise OSError("down")
+        self.assertEqual(qqbot.download_image_detailed(
+            "https://x/a", fetcher=boom)[1], "fetch_error")
+
     def test_cleanup_age_and_count(self):
         d = Path(TMP) / "images-cleanup"
         d.mkdir(parents=True, exist_ok=True)

@@ -29,6 +29,7 @@ import fcntl
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -225,6 +226,22 @@ class TokenManager:
         return self._token
 
 
+def fetch_bot_id(token_mgr) -> str:
+    """GET /users/@me 取机器人自身 id（识别全部消息里的 @ 用）。
+    失败返回空串，不阻断启动。"""
+    try:
+        import requests
+        resp = requests.get(
+            f"{QQ_API_BASE}/users/@me",
+            headers={"Authorization": f"QQBot {token_mgr.token()}"},
+            timeout=15)
+        if resp.status_code == 200:
+            return str(resp.json().get("id") or "")
+    except Exception:
+        pass
+    return ""
+
+
 # ---------------------------------------------------------------- 队列
 class PendingQueue:
     """pending 队列：{"msgs":[...]}，与微信桥同格式，flock + 原子写。"""
@@ -412,6 +429,100 @@ def quote_structure_summary(data: dict) -> str:
     return json.dumps(summary, ensure_ascii=False)
 
 
+def event_structure_summary(event: str, data: dict) -> str:
+    """所有消息事件的安全结构摘要（排查事件分支/附件位置）。
+    只记事件类型、键名、附件数量与 content_type、msg_elements 层数与
+    每层 message_type/附件数、mentions 数量与 is_you 标记、正文里
+    <@…> 的个数。绝不记正文、URL、openid、ext 值。"""
+    def att_count(obj):
+        atts = obj.get("attachments") if isinstance(obj, dict) else None
+        if not isinstance(atts, list):
+            return []
+        return [str(a.get("content_type") or a.get("mime_type") or "?")[:40]
+                for a in atts if isinstance(a, dict)]
+
+    def levels(elems, depth=0):
+        out = []
+        if depth > 6 or not isinstance(elems, list):
+            return out
+        for el in elems:
+            if not isinstance(el, dict):
+                continue
+            out.append({"depth": depth,
+                        "message_type": el.get("message_type"),
+                        "attachments": att_count(el)})
+            for key in ("msg_elements", "elements"):
+                out.extend(levels(el.get(key), depth + 1))
+        return out
+
+    mentions = data.get("mentions")
+    mention_flags = []
+    if isinstance(mentions, list):
+        for m in mentions:
+            if isinstance(m, dict):
+                mention_flags.append({
+                    "keys": sorted(m.keys()),
+                    "is_you": bool(m.get("is_you") or m.get("is_bot")),
+                    "bot": bool(m.get("bot"))})
+    content = data.get("content") or ""
+    summary = {
+        "event": event,
+        "top_keys": sorted(data.keys()),
+        "message_type": data.get("message_type"),
+        "top_attachments": att_count(data),
+        "msg_elements": levels(data.get("msg_elements")),
+        "parallel_keys": (sorted(data["parallel_message"].keys())
+                          if isinstance(data.get("parallel_message"), dict)
+                          else None),
+        "mentions": mention_flags,
+        "content_mentions": len(re.findall(r"<@[^>]+>", content))
+        if isinstance(content, str) else 0,
+    }
+    return json.dumps(summary, ensure_ascii=False)
+
+
+def mentions_bot(data: dict, bot_openid: str = "") -> bool:
+    """判断一条群消息是否 @ 了机器人本身。
+
+    开「获取群内全部消息」后，@ 机器人的消息也可能只以
+    GROUP_MESSAGE_CREATE 到达（不再单独发 GROUP_AT_MESSAGE_CREATE），
+    必须靠 mentions 标记或正文里的 <@机器人id> 识别，否则会被
+    群上下文分支吞掉、不入队。"""
+    mentions = data.get("mentions")
+    if isinstance(mentions, list):
+        for m in mentions:
+            if not isinstance(m, dict):
+                continue
+            if m.get("is_you") or m.get("is_bot") or m.get("bot"):
+                return True
+            if bot_openid and bot_openid in (
+                    m.get("id"), m.get("member_openid"),
+                    m.get("user_openid"), m.get("openid")):
+                return True
+    content = data.get("content") or ""
+    if bot_openid and isinstance(content, str):
+        return f"<@{bot_openid}>" in content
+    return False
+
+
+BOT_ID_PATH = DATA / "bot-id.json"
+
+
+def load_bot_id() -> str:
+    try:
+        return str(json.loads(
+            BOT_ID_PATH.read_text(encoding="utf-8")).get("bot_id") or "")
+    except Exception:
+        return ""
+
+
+def save_bot_id(bot_id: str):
+    if not bot_id:
+        return
+    _ensure_dirs()
+    _atomic_write(BOT_ID_PATH, json.dumps({"bot_id": bot_id}) + "\n")
+
+
 GROUP_CONTEXT_PATH = DATA / "group-context.json"
 GROUP_CONTEXT_MAX = 50  # 每群保留最近条数
 
@@ -545,22 +656,27 @@ def _fetch_image_bytes(url: str, limit: int) -> bytes:
         return b"".join(chunks)
 
 
-def download_image(url: str, fetcher=None, clock=time.time,
-                   image_dir=None):
-    """下载一张图片到 data/images/（0700/0600），返回绝对路径 str 或 None。
-    限大小、限 jpg/png/gif/webp（按文件头判），文件名不带用户信息。"""
+def download_image_detailed(url: str, fetcher=None, clock=time.time,
+                            image_dir=None):
+    """同 download_image，但返回 (路径或 None, 失败原因分类)。
+    原因只记分类（bad_scheme/too_large/bad_format/fetch_error/empty），
+    不带 URL，供日志排查。"""
     if not url.startswith(("https://", "http://")):
-        return None
+        return None, "bad_scheme"
     fetch = fetcher or (lambda u: _fetch_image_bytes(u, MAX_IMAGE_BYTES))
     try:
         blob = fetch(url)
+    except ValueError:
+        return None, "too_large"
     except Exception:
-        return None
-    if not blob or len(blob) > MAX_IMAGE_BYTES:
-        return None
+        return None, "fetch_error"
+    if not blob:
+        return None, "empty"
+    if len(blob) > MAX_IMAGE_BYTES:
+        return None, "too_large"
     ext = sniff_image_ext(blob)
     if not ext:
-        return None
+        return None, "bad_format"
     d = Path(image_dir) if image_dir else IMAGE_DIR
     d.mkdir(parents=True, exist_ok=True)
     try:
@@ -576,7 +692,16 @@ def download_image(url: str, fetcher=None, clock=time.time,
     finally:
         os.close(fd)
     cleanup_images(image_dir=d, clock=clock)
-    return str(path)
+    return str(path), ""
+
+
+def download_image(url: str, fetcher=None, clock=time.time,
+                   image_dir=None):
+    """下载一张图片到 data/images/（0700/0600），返回绝对路径 str 或 None。
+    限大小、限 jpg/png/gif/webp（按文件头判），文件名不带用户信息。"""
+    path, _reason = download_image_detailed(
+        url, fetcher=fetcher, clock=clock, image_dir=image_dir)
+    return path
 
 
 def cleanup_images(image_dir=None, clock=time.time,
@@ -611,25 +736,48 @@ def cleanup_images(image_dir=None, clock=time.time,
 
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
-                 image_fetcher=None):
+                 image_fetcher=None, bot_openid=None):
         self.cfg = cfg if cfg is not None else load_config()
         self.queue = queue or PendingQueue()
         self.gate = Gatekeeper(self.cfg, clock=clock)
         self._clock = clock
         self._image_fetcher = image_fetcher
         self._seen = {}  # msg_id -> ts，去重（内存，重启后靠队列侧幂等）
+        # 机器人自身 id：识别「全部消息」里 @ 自己用；READY/API 学到后落盘
+        self.bot_openid = bot_openid if bot_openid is not None \
+            else load_bot_id()
+
+    def set_bot_id(self, bot_id: str):
+        if bot_id and bot_id != self.bot_openid:
+            self.bot_openid = bot_id
+            save_bot_id(bot_id)
+            log(f"BOT_ID 已记录机器人 id（前缀 {bot_id[:8]}…）")
 
     def handle_event(self, event: str, data: dict):
         """处理网关 Dispatch 事件。返回入队条目或 None（忽略）。"""
-        if event == "GROUP_MESSAGE_CREATE":
-            # 群全部消息权限：只记上下文，不回复不唤醒
+        # 所有消息事件都记安全结构日志（只记键名/类型/计数，不记
+        # 正文/URL/openid），排查事件分支与附件位置。
+        if event in ("GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE") or (
+                event == "GROUP_MESSAGE_CREATE" and (
+                    mentions_bot(data, self.bot_openid)
+                    or re.search(r"<@[^>]+>", data.get("content") or "")
+                    or data.get("attachments")
+                    or data.get("msg_elements"))):
+            log(f"EVENT_STRUCT {event_structure_summary(event, data)}")
+        record_context_after = False
+        if event == "GROUP_MESSAGE_CREATE" and \
+                not mentions_bot(data, self.bot_openid):
+            # 群全部消息权限：非 @ 消息只记上下文，不回复不唤醒
             author = data.get("author") or {}
             record_group_context(
                 data.get("group_openid", ""),
                 author.get("member_openid", ""),
                 (data.get("content") or "").strip())
             return None
-        if event == "GROUP_AT_MESSAGE_CREATE":
+        if event in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+            # GROUP_MESSAGE_CREATE 里 @ 机器人的消息与 GROUP_AT 同等处理；
+            # 上下文在入队后补记，避免最近消息里混入自己这条
+            record_context_after = event == "GROUP_MESSAGE_CREATE"
             session_type = "group"
             author = data.get("author") or {}
             sender = author.get("member_openid", "")
@@ -643,11 +791,6 @@ class Bridge:
             return None
         msg_id = data.get("id", "")
         content = (data.get("content") or "").strip()
-        # 引用事件结构日志（只记键名/类型/附件计数，不记正文/URL/openid），
-        # 排查引用图片提取；无引用痕迹的普通消息不记。
-        if (data.get("msg_elements") or data.get("parallel_message")
-                or data.get("message_type") == 103):
-            log(f"QUOTE_STRUCT {event} {quote_structure_summary(data)}")
         # 引用回复：QQ 把被引内容放在引用字段里，content 只有新文本
         quoted = extract_quoted(data)
         if quoted:
@@ -676,13 +819,17 @@ class Bridge:
         # 图片附件：权限/限流通过后才下载（陌生人、超限群友不落盘）。
         # 群友图片消息与文字同样计入上面的冷却/每日上限。
         images, img_failed = [], 0
-        for att in extract_image_attachments(data)[:MAX_IMAGES_PER_MSG]:
-            p = download_image(att["url"], fetcher=self._image_fetcher,
-                               clock=self._clock)
+        atts = extract_image_attachments(data)
+        if atts:
+            log(f"IMG_FOUND count={len(atts)}")
+        for att in atts[:MAX_IMAGES_PER_MSG]:
+            p, why = download_image_detailed(
+                att["url"], fetcher=self._image_fetcher, clock=self._clock)
             if p:
                 images.append(p)
             else:
                 img_failed += 1
+                log(f"IMG_FAIL reason={why}")
         if images and not content:
             content = "[图片]"
         if img_failed:
@@ -705,7 +852,11 @@ class Bridge:
             "images": images,  # 本地绝对路径列表，worker 用 muse.read 看图
         }
         n = self.queue.append(entry)
-        log(f"QUEUED {session_type} role={role} pending={n}")
+        log(f"QUEUED {session_type} role={role} pending={n} "
+            f"images={len(images)}")
+        if record_context_after:
+            record_group_context(group_openid, sender,
+                                 (data.get("content") or "").strip())
         return entry
 
     def _record_unknown(self, openid: str):
@@ -928,6 +1079,9 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                             event = payload.get("t")
                             data = payload.get("d") or {}
                             if event == "READY":
+                                bridge.set_bot_id(
+                                    str((data.get("user") or {}).get("id")
+                                        or ""))
                                 session_id = data.get("session_id")
                                 _save_session()
                                 _write_status("connected")
@@ -995,6 +1149,8 @@ def cmd_daemon(_args) -> int:
     cleanup_images()
     tm = TokenManager(app_id, app_secret)
     tm.token()  # 启动先验证凭证可用，失败直接报错退出
+    if not bridge.bot_openid:
+        bridge.set_bot_id(fetch_bot_id(tm))
     _write_status("starting")
     log("daemon 启动")
     try:
