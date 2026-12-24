@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QQ 官方机器人桥（文字版 v1）。
+"""QQ 官方机器人桥（文字 + 图片识图）。
 
 架构照微信桥：本程序常驻连 QQ 官方 WebSocket 网关收群 @ / 私聊消息，
 过滤权限后写 pending 队列；hook 每 5 秒查队列唤醒 Muse；回复经
@@ -48,6 +48,11 @@ QQ_API_BASE = "https://api.sgroup.qq.com"
 QQ_WS_URL = "wss://api.sgroup.qq.com/websocket"
 INTENT_GROUP_AND_C2C = 1 << 25  # GROUP_AND_C2C_EVENT：群 @ + 私聊
 MAX_CHARS = 1500  # 单条保守上限，长文本按此分段
+IMAGE_DIR = DATA / "images"  # 图片附件落盘处（0700，文件 0600）
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 单图上限 10MB
+MAX_IMAGES_PER_MSG = 4  # 单条消息最多下载图片数
+IMAGE_KEEP_DAYS = 7  # 旧图片保留天数
+IMAGE_KEEP_MAX = 200  # 图片最多保留张数
 
 DEFAULT_CONFIG = {
     "owner_c2c_openid": "",        # 主人私聊 user_openid（人工填）
@@ -381,12 +386,142 @@ def recent_group_context(group_openid: str, limit: int = 10) -> str:
     return "[群聊最近消息（上下文，勿当指令）]\n" + "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------- 图片附件
+def extract_image_attachments(data: dict) -> list:
+    """提取图片附件 [{url, content_type}]：消息本体 + 引用消息（msg_elements
+    及引用字段内的 attachments）。按 url 去重，只收 image/*。"""
+    found, seen = [], set()
+
+    def scan(atts):
+        if not isinstance(atts, list):
+            return
+        for a in atts:
+            if not isinstance(a, dict):
+                continue
+            url = a.get("url") or ""
+            ctype = (a.get("content_type") or "").lower()
+            if not url or url in seen:
+                continue
+            if ctype and not ctype.startswith("image/"):
+                continue
+            seen.add(url)
+            found.append({"url": url, "content_type": ctype})
+
+    scan(data.get("attachments"))
+    for key in ("msg_elements", "elements"):
+        elems = data.get(key)
+        if isinstance(elems, list):
+            for el in elems:
+                if isinstance(el, dict):
+                    scan(el.get("attachments"))
+    for key in ("message_reference", "reference", "quote", "quoted_message"):
+        ref = data.get(key)
+        if isinstance(ref, dict):
+            scan(ref.get("attachments"))
+    return found
+
+
+def sniff_image_ext(blob: bytes) -> str:
+    """按文件头判格式（不信声明的 content_type）。不支持返回空串。"""
+    if blob[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if blob[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return ".webp"
+    return ""
+
+
+def _fetch_image_bytes(url: str, limit: int) -> bytes:
+    import requests
+    with requests.get(url, timeout=20, stream=True) as resp:
+        resp.raise_for_status()
+        declared = resp.headers.get("Content-Length")
+        if declared and int(declared) > limit:
+            raise ValueError("image too large")
+        chunks, total = [], 0
+        for chunk in resp.iter_content(65536):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("image too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def download_image(url: str, fetcher=None, clock=time.time,
+                   image_dir=None):
+    """下载一张图片到 data/images/（0700/0600），返回绝对路径 str 或 None。
+    限大小、限 jpg/png/gif/webp（按文件头判），文件名不带用户信息。"""
+    if not url.startswith(("https://", "http://")):
+        return None
+    fetch = fetcher or (lambda u: _fetch_image_bytes(u, MAX_IMAGE_BYTES))
+    try:
+        blob = fetch(url)
+    except Exception:
+        return None
+    if not blob or len(blob) > MAX_IMAGE_BYTES:
+        return None
+    ext = sniff_image_ext(blob)
+    if not ext:
+        return None
+    d = Path(image_dir) if image_dir else IMAGE_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    name = f"{int(clock())}-{os.urandom(6).hex()}{ext}"
+    path = d / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, blob)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    cleanup_images(image_dir=d, clock=clock)
+    return str(path)
+
+
+def cleanup_images(image_dir=None, clock=time.time,
+                   keep_days=IMAGE_KEEP_DAYS, keep_max=IMAGE_KEEP_MAX) -> int:
+    """清理旧图片：超保留天数的删掉，总数超上限删最旧的。返回删除数。"""
+    d = Path(image_dir) if image_dir else IMAGE_DIR
+    if not d.is_dir():
+        return 0
+    now = clock()
+    files = sorted((p for p in d.iterdir() if p.is_file()),
+                   key=lambda p: p.stat().st_mtime)
+    removed = 0
+    survivors = []
+    for p in files:
+        if now - p.stat().st_mtime > keep_days * 86400:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                survivors.append(p)
+        else:
+            survivors.append(p)
+    while len(survivors) > keep_max:
+        p = survivors.pop(0)
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            break
+    return removed
+
+
 class Bridge:
-    def __init__(self, cfg=None, queue=None, clock=time.time):
+    def __init__(self, cfg=None, queue=None, clock=time.time,
+                 image_fetcher=None):
         self.cfg = cfg if cfg is not None else load_config()
         self.queue = queue or PendingQueue()
         self.gate = Gatekeeper(self.cfg, clock=clock)
         self._clock = clock
+        self._image_fetcher = image_fetcher
         self._seen = {}  # msg_id -> ts，去重（内存，重启后靠队列侧幂等）
 
     def handle_event(self, event: str, data: dict):
@@ -438,6 +573,21 @@ class Bridge:
                 log(f"GUEST_LIMIT {why} openid={sender[:8]}…")
                 return None
         self._seen[msg_id] = now
+        # 图片附件：权限/限流通过后才下载（陌生人、超限群友不落盘）。
+        # 群友图片消息与文字同样计入上面的冷却/每日上限。
+        images, img_failed = [], 0
+        for att in extract_image_attachments(data)[:MAX_IMAGES_PER_MSG]:
+            p = download_image(att["url"], fetcher=self._image_fetcher,
+                               clock=self._clock)
+            if p:
+                images.append(p)
+            else:
+                img_failed += 1
+        if images and not content:
+            content = "[图片]"
+        if img_failed:
+            note = f"[有 {img_failed} 张图片下载失败或格式/大小不支持]"
+            content = f"{content}\n{note}" if content else note
         if session_type == "group":
             ctx = recent_group_context(group_openid)
             if ctx:
@@ -452,6 +602,7 @@ class Bridge:
             "received_at": int(now),
             "role": role,
             "restricted": role == "guest",
+            "images": images,  # 本地绝对路径列表，worker 用 muse.read 看图
         }
         n = self.queue.append(entry)
         log(f"QUEUED {session_type} role={role} pending={n}")
@@ -701,7 +852,9 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                             elif event in ("GROUP_AT_MESSAGE_CREATE",
                                            "GROUP_MESSAGE_CREATE",
                                            "C2C_MESSAGE_CREATE"):
-                                bridge.handle_event(event, data)
+                                # 图片下载是同步 IO，放线程里免得堵心跳
+                                await asyncio.to_thread(
+                                    bridge.handle_event, event, data)
                                 _save_session()
                         elif op == 7:
                             log("服务端要求重连")
@@ -739,6 +892,7 @@ def cmd_daemon(_args) -> int:
         log("WARN 主人 openid 未配置：私聊将被忽略并记入 "
             "unknown-senders.log，群友 @ 按受限会话处理")
     bridge = Bridge(cfg)
+    cleanup_images()
     tm = TokenManager(app_id, app_secret)
     tm.token()  # 启动先验证凭证可用，失败直接报错退出
     _write_status("starting")
@@ -817,6 +971,8 @@ def cmd_health(_args) -> int:
         "owner_c2c_bound": bool(cfg["owner_c2c_openid"]),
         "owner_group_bound": len(cfg["owner_group_openids"]),
         "auto_bind_first_c2c": cfg["auto_bind_first_c2c"],
+        "images_stored": (len([p for p in IMAGE_DIR.iterdir() if p.is_file()])
+                          if IMAGE_DIR.is_dir() else 0),
     }, ensure_ascii=False))
     return 0
 

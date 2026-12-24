@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -243,6 +244,113 @@ class TestSend(unittest.TestCase):
         self.assertEqual(qqbot.split_text("短"), ["短"])
         parts = qqbot.split_text("a" * 1500 + "\n" + "b" * 10)
         self.assertEqual(len(parts), 2)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png-body"
+JPG = b"\xff\xd8\xff\xe0" + b"fake-jpg-body"
+
+
+class TestImages(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock(int(time.time()))  # 清理按 mtime 算，需真实时间
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-img-{self.id()}.json")
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
+                       owner_group_openids=["OWNER_GROUP"],
+                       guest_cooldown_secs=0)
+        self.bridge = qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            image_fetcher=lambda url: PNG)
+
+    def test_extract_attachments_and_quoted(self):
+        atts = qqbot.extract_image_attachments({
+            "attachments": [
+                {"url": "https://x/1.png", "content_type": "image/png"},
+                {"url": "https://x/2.mp4", "content_type": "video/mp4"},
+                {"url": "https://x/1.png", "content_type": "image/png"}],
+            "msg_elements": [{"content": "引用文字", "attachments": [
+                {"url": "https://x/3.jpg", "content_type": "image/jpeg"}]}]})
+        self.assertEqual([a["url"] for a in atts],
+                         ["https://x/1.png", "https://x/3.jpg"])
+
+    def test_sniff_and_limits(self):
+        self.assertEqual(qqbot.sniff_image_ext(PNG), ".png")
+        self.assertEqual(qqbot.sniff_image_ext(JPG), ".jpg")
+        self.assertEqual(qqbot.sniff_image_ext(b"GIF89a...."), ".gif")
+        self.assertEqual(qqbot.sniff_image_ext(b"RIFF....WEBP.."), ".webp")
+        self.assertEqual(qqbot.sniff_image_ext(b"not an image"), "")
+        # 格式不支持 / 超大小 / 非 http(s) 都拒绝
+        self.assertIsNone(qqbot.download_image(
+            "https://x/a", fetcher=lambda u: b"hello", clock=self.clock))
+        big = PNG + b"x" * qqbot.MAX_IMAGE_BYTES
+        self.assertIsNone(qqbot.download_image(
+            "https://x/a", fetcher=lambda u: big, clock=self.clock))
+        self.assertIsNone(qqbot.download_image(
+            "file:///etc/passwd", fetcher=lambda u: PNG, clock=self.clock))
+
+    def test_owner_image_queued_with_path_and_perms(self):
+        e = self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img1", "content": "看看这张",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/1.png",
+                             "content_type": "image/png"}]})
+        self.assertEqual(len(e["images"]), 1)
+        p = Path(e["images"][0])
+        self.assertTrue(p.is_file())
+        self.assertEqual(p.read_bytes(), PNG)
+        self.assertEqual(oct(p.stat().st_mode)[-3:], "600")
+        self.assertEqual(oct(p.parent.stat().st_mode)[-3:], "700")
+        self.assertNotIn("OWNER", p.name)
+
+    def test_guest_image_allowed_stranger_not_downloaded(self):
+        calls = []
+        self.bridge._image_fetcher = lambda u: calls.append(u) or PNG
+        e = self.bridge.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": "img2", "content": "@Muse 这是啥", "group_openid": "GRP1",
+            "author": {"member_openid": "GUEST_IMG"},
+            "attachments": [{"url": "https://x/2.png",
+                             "content_type": "image/png"}]})
+        self.assertEqual(e["role"], "guest")
+        self.assertEqual(len(e["images"]), 1)
+        # 陌生人私聊：忽略且不下载
+        self.assertIsNone(self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img3", "content": "",
+            "author": {"user_openid": "STRANGER_IMG"},
+            "attachments": [{"url": "https://x/3.png",
+                             "content_type": "image/png"}]}))
+        self.assertEqual(len(calls), 1)
+
+    def test_download_failure_keeps_message(self):
+        def boom(url):
+            raise OSError("network down")
+        self.bridge._image_fetcher = boom
+        e = self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "img4", "content": "图呢",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/4.png",
+                             "content_type": "image/png"}]})
+        self.assertIsNotNone(e)
+        self.assertEqual(e["images"], [])
+        self.assertIn("下载失败", e["content"])
+
+    def test_cleanup_age_and_count(self):
+        d = Path(TMP) / "images-cleanup"
+        d.mkdir(parents=True, exist_ok=True)
+        now = self.clock.t
+        for i in range(5):
+            p = d / f"{i}.png"
+            p.write_bytes(PNG)
+            os.utime(p, (now - i * 86400, now - i * 86400))
+        # 保留 2 天：删掉 3、4 天前的两张
+        removed = qqbot.cleanup_images(image_dir=d, clock=self.clock,
+                                       keep_days=2, keep_max=200)
+        self.assertEqual(removed, 2)
+        self.assertEqual(len(list(d.iterdir())), 3)
+        # 总数上限 2：再删最旧一张
+        removed = qqbot.cleanup_images(image_dir=d, clock=self.clock,
+                                       keep_days=365, keep_max=2)
+        self.assertEqual(removed, 1)
+        self.assertEqual(len(list(d.iterdir())), 2)
 
 
 if __name__ == "__main__":
