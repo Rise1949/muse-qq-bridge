@@ -333,23 +333,83 @@ class Gatekeeper:
 
 # ---------------------------------------------------------------- 事件处理
 def extract_quoted(data: dict) -> str:
-    """从事件里提取被引用消息的文本（兼容多种字段名）。"""
-    for key in ("message_reference", "reference", "quote", "quoted_message"):
-        ref = data.get(key)
-        if isinstance(ref, dict):
-            for k in ("content", "text", "msg_content"):
-                v = ref.get(k)
-                if isinstance(v, str) and v.strip():
-                    return v.strip()[:500]
-    elems = data.get("msg_elements") or data.get("elements")
-    if isinstance(elems, list):
-        for el in elems:
-            if isinstance(el, dict):
-                for k in ("content", "text"):
-                    v = el.get(k)
-                    if isinstance(v, str) and v.strip():
-                        return v.strip()[:500]
+    """从事件里提取被引用消息的文本（兼容多种字段名，msg_elements 递归）。"""
+    def from_obj(obj, depth=0):
+        if depth > 6 or not isinstance(obj, dict):
+            return ""
+        for k in ("content", "text", "msg_content"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()[:500]
+        for key in ("msg_elements", "elements", "parallel_message",
+                    "message_reference", "reference", "quote",
+                    "quoted_message"):
+            child = obj.get(key)
+            if isinstance(child, list):
+                for el in child:
+                    got = from_obj(el, depth + 1)
+                    if got:
+                        return got
+            elif isinstance(child, dict):
+                got = from_obj(child, depth + 1)
+                if got:
+                    return got
+        return ""
+
+    for key in ("message_reference", "reference", "quote", "quoted_message",
+                "parallel_message"):
+        got = from_obj(data.get(key))
+        if got:
+            return got
+    for key in ("msg_elements", "elements"):
+        elems = data.get(key)
+        if isinstance(elems, list):
+            for el in elems:
+                got = from_obj(el)
+                if got:
+                    return got
     return ""
+
+
+def quote_structure_summary(data: dict) -> str:
+    """引用事件的安全结构摘要：只记键名、message_type、attachments 数量与
+    content_type，绝不记正文、URL、openid、密钥。排查引用图片提取用。"""
+    def att_types(atts):
+        if not isinstance(atts, list):
+            return []
+        return [str(a.get("content_type") or a.get("mime_type") or "?")[:40]
+                for a in atts if isinstance(a, dict)]
+
+    def elem_summary(el, depth=0):
+        if depth > 6 or not isinstance(el, dict):
+            return {}
+        out = {"keys": sorted(el.keys()),
+               "message_type": el.get("message_type"),
+               "attachments": att_types(el.get("attachments"))}
+        nested = []
+        for key in ("msg_elements", "elements"):
+            child = el.get(key)
+            if isinstance(child, list):
+                nested.extend(elem_summary(c, depth + 1) for c in child)
+        if nested:
+            out["nested"] = nested
+        return out
+
+    summary = {
+        "top_keys": sorted(data.keys()),
+        "message_type": data.get("message_type"),
+        "top_attachments": att_types(data.get("attachments")),
+        "msg_elements": [elem_summary(el) for el in
+                         (data.get("msg_elements") or [])
+                         if isinstance(el, dict)],
+        "parallel_keys": (sorted(data["parallel_message"].keys())
+                          if isinstance(data.get("parallel_message"), dict)
+                          else None),
+        "ext_keys": [str(x).split("=", 1)[0][:30]
+                     for x in (data.get("ext") or [])
+                     if isinstance(x, str)],
+    }
+    return json.dumps(summary, ensure_ascii=False)
 
 
 GROUP_CONTEXT_PATH = DATA / "group-context.json"
@@ -388,9 +448,18 @@ def recent_group_context(group_openid: str, limit: int = 10) -> str:
 
 # ---------------------------------------------------------------- 图片附件
 def extract_image_attachments(data: dict) -> list:
-    """提取图片附件 [{url, content_type}]：消息本体 + 引用消息（msg_elements
-    及引用字段内的 attachments）。按 url 去重，只收 image/*。"""
+    """提取图片附件 [{url, content_type}]：消息本体 + 引用消息。
+
+    QQ 的 msg_elements 是递归结构（引用元素 message_type=103，附件可能在
+    嵌套元素的 attachments 里），parallel_message 也可能带被引内容，
+    所以按容器字段递归扫描。按 url 去重，只收图片。"""
     found, seen = [], set()
+
+    def add(url, ctype=""):
+        if not isinstance(url, str) or not url or url in seen:
+            return
+        seen.add(url)
+        found.append({"url": url, "content_type": ctype})
 
     def scan(atts):
         if not isinstance(atts, list):
@@ -398,26 +467,52 @@ def extract_image_attachments(data: dict) -> list:
         for a in atts:
             if not isinstance(a, dict):
                 continue
-            url = a.get("url") or ""
-            ctype = (a.get("content_type") or "").lower()
-            if not url or url in seen:
+            url = (a.get("url") or a.get("download_url")
+                   or a.get("file_url") or a.get("media_url") or "")
+            ctype = str(a.get("content_type") or a.get("mime_type")
+                        or "").lower()
+            filename = str(a.get("filename") or "").lower()
+            is_image = (ctype.startswith("image/")
+                        or ctype in ("image", "picture")
+                        or (not ctype and filename.endswith(
+                            (".jpg", ".jpeg", ".png", ".gif", ".webp"))))
+            if ctype and not is_image:
                 continue
-            if ctype and not ctype.startswith("image/"):
-                continue
-            seen.add(url)
-            found.append({"url": url, "content_type": ctype})
+            if not ctype and not is_image:
+                # 无类型无文件名：仍尝试下载，靠文件头判格式兜底
+                pass
+            add(url, ctype)
 
-    scan(data.get("attachments"))
-    for key in ("msg_elements", "elements"):
-        elems = data.get(key)
-        if isinstance(elems, list):
-            for el in elems:
-                if isinstance(el, dict):
-                    scan(el.get("attachments"))
-    for key in ("message_reference", "reference", "quote", "quoted_message"):
-        ref = data.get(key)
-        if isinstance(ref, dict):
-            scan(ref.get("attachments"))
+    def scan_ark(obj):
+        """图片卡片（ark_type=picture）的预览图在 fields.preview。"""
+        if not isinstance(obj, dict):
+            return
+        if str(obj.get("ark_type") or "") == "picture":
+            fields = obj.get("fields")
+            if isinstance(fields, dict):
+                add(fields.get("preview") or "", "image/*")
+
+    def walk(obj, depth=0):
+        if depth > 6 or not isinstance(obj, dict):
+            return
+        scan(obj.get("attachments"))
+        scan_ark(obj.get("ark_data"))
+        scan_ark(obj.get("ark"))
+        for key in ("msg_elements", "elements"):
+            child = obj.get(key)
+            if isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+        for key in ("parallel_message", "message_reference", "reference",
+                    "quote", "quoted_message"):
+            child = obj.get(key)
+            if isinstance(child, dict):
+                walk(child, depth + 1)
+            elif isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+
+    walk(data)
     return found
 
 
@@ -548,6 +643,11 @@ class Bridge:
             return None
         msg_id = data.get("id", "")
         content = (data.get("content") or "").strip()
+        # 引用事件结构日志（只记键名/类型/附件计数，不记正文/URL/openid），
+        # 排查引用图片提取；无引用痕迹的普通消息不记。
+        if (data.get("msg_elements") or data.get("parallel_message")
+                or data.get("message_type") == 103):
+            log(f"QUOTE_STRUCT {event} {quote_structure_summary(data)}")
         # 引用回复：QQ 把被引内容放在引用字段里，content 只有新文本
         quoted = extract_quoted(data)
         if quoted:

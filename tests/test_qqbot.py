@@ -273,6 +273,45 @@ class TestImages(unittest.TestCase):
         self.assertEqual([a["url"] for a in atts],
                          ["https://x/1.png", "https://x/3.jpg"])
 
+    def test_extract_nested_quoted_image(self):
+        # QQ msg_elements 递归：引用元素(103)嵌套里才有图片附件
+        atts = qqbot.extract_image_attachments({
+            "content": "评价一下", "message_type": 103,
+            "msg_elements": [{
+                "message_type": 103, "content": "[图片]",
+                "msg_elements": [{
+                    "content": "",
+                    "attachments": [{
+                        "url": "https://x/nested.jpg",
+                        "content_type": "image/jpeg"}]}]}],
+            "parallel_message": {"attachments": [{
+                "url": "https://x/parallel.png",
+                "content_type": "image/png"}]}})
+        self.assertEqual([a["url"] for a in atts],
+                         ["https://x/nested.jpg",
+                          "https://x/parallel.png"])
+        # 图片卡片预览图
+        atts = qqbot.extract_image_attachments({
+            "ark_data": {"ark_type": "picture",
+                         "fields": {"preview": "https://x/card.jpg"}}})
+        self.assertEqual([a["url"] for a in atts], ["https://x/card.jpg"])
+
+    def test_quote_structure_summary_is_safe(self):
+        s = qqbot.quote_structure_summary({
+            "id": "SECRET_ID", "content": "私密正文",
+            "author": {"member_openid": "OPENID_FULL_VALUE"},
+            "message_type": 103,
+            "msg_elements": [{"message_type": 103, "content": "被引正文",
+                              "attachments": [{
+                                  "url": "https://x/secret.jpg?rkey=abc",
+                                  "content_type": "image/jpeg"}]}],
+            "ext": ["ref_msg_idx=IDX_SECRET", "auth_token=TOKEN_SECRET"]})
+        for leak in ("私密正文", "被引正文", "OPENID_FULL_VALUE",
+                     "secret.jpg", "rkey", "IDX_SECRET", "TOKEN_SECRET"):
+            self.assertNotIn(leak, s)
+        self.assertIn("image/jpeg", s)
+        self.assertIn("ref_msg_idx", s)
+
     def test_sniff_and_limits(self):
         self.assertEqual(qqbot.sniff_image_ext(PNG), ".png")
         self.assertEqual(qqbot.sniff_image_ext(JPG), ".jpg")
