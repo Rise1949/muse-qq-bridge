@@ -25,7 +25,7 @@
 6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。
 
 ## 已知限制
-- 图片识图：私聊发图、群里 @ 带图、引用图片消息 @ 机器人，桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。文件/语音未做。
+- 图片识图发法：私聊直接发图即可（不用引用、不用 @）；群聊必须图和 @ 同一条，或引用图片消息再 @ 机器人，先发图再单独 @ 看不到。桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。文件/语音未做。
 - 被动回复窗口：单聊/群聊 60 分钟（群主为管理员时群聊每条可回 50 次，单聊 4 次、群聊默认 5 次）；冷启动约 1 分钟在窗口内。主动推送未做（官方限制多、用户可关）。
 - 主人插话优先：主人消息入队时排到群友消息前面。
 - 往 QQ 发图片：`run-qq.sh send-image --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口，不用 OneBot；占一次被动回复次数。
@@ -40,7 +40,7 @@
 - config.json 改动热加载生效（daemon 每条消息/心跳查 mtime，不用重启不断线）；控制台保存设置后回主聊天喊 Muse 执行写入。
 
 ## 图片识图故障排查（V1.2 实测结论，2026-12-24）
-1. 发法：图和 @ 同一条，或引用图片再 @；先发图再单独 @ 看不到。
+1. 发法：私聊直接发图（不用引用）；群聊图和 @ 同一条，或引用图片再 @；群里先发图再单独 @ 看不到。
 2. 全量群消息档下 @ 只走 GROUP_MESSAGE_CREATE，靠 mentions is_you/bot 识别入队，非 @ 只记上下文。
 3. 引用图片附件在 msg_elements 嵌套层，递归提取。
 4. QQ 图片 CDN multimedia.nt.qq.com.cn 从云端 shell 出口不可达，官方无带 token 下载接口；browser.open 拿不到图片，hook worker 无 browser.browse。
