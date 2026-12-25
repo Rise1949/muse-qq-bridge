@@ -889,7 +889,8 @@ def cleanup_images(image_dir=None, clock=time.time,
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
                  image_fetcher=None, bot_openid=None,
-                 instant_sender=None, seen_store=None):
+                 instant_sender=None, seen_store=None,
+                 watch_config=False):
         self.cfg = cfg if cfg is not None else load_config()
         self.queue = queue or PendingQueue()
         self.gate = Gatekeeper(self.cfg, clock=clock)
@@ -898,9 +899,38 @@ class Bridge:
         self._seen = seen_store or SeenStore(clock=clock)
         self.instant_sender = instant_sender  # /ping /status 秒回发送器
         self._instant_last = {}  # 群友秒回冷却 sender -> ts（60 秒）
+        self._watch_config = watch_config
+        self._cfg_mtime = self._config_mtime()
         # 机器人自身 id：识别「全部消息」里 @ 自己用；READY/API 学到后落盘
         self.bot_openid = bot_openid if bot_openid is not None \
             else load_bot_id()
+
+    @staticmethod
+    def _config_mtime() -> float:
+        try:
+            return (DATA / "config.json").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def reload_config_if_changed(self) -> bool:
+        """config.json 变更时热加载（不用重启 daemon、不断线）。
+        主人绑定字段一并更新；损坏的 config 保持旧配置并记日志。"""
+        if not self._watch_config:
+            return False
+        mtime = self._config_mtime()
+        if mtime == self._cfg_mtime:
+            return False
+        try:
+            new_cfg = load_config()
+        except SystemExit as e:
+            log(f"CONFIG_RELOAD 失败，保持旧配置: {e}")
+            self._cfg_mtime = mtime
+            return False
+        self.cfg = new_cfg
+        self.gate.cfg = new_cfg
+        self._cfg_mtime = mtime
+        log("CONFIG_RELOAD 配置已热加载")
+        return True
 
     def set_bot_id(self, bot_id: str):
         if bot_id and bot_id != self.bot_openid:
@@ -910,6 +940,7 @@ class Bridge:
 
     def handle_event(self, event: str, data: dict):
         """处理网关 Dispatch 事件。返回入队条目或 None（忽略）。"""
+        self.reload_config_if_changed()
         # 所有消息事件都记安全结构日志（只记键名/类型/计数，不记
         # 正文/URL/openid），排查事件分支与附件位置。
         if event in ("GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE") or (
@@ -1311,6 +1342,7 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                         await ws.send(json.dumps(
                             {"op": 1, "d": last_seq}))
                         (DATA / "daemon-heartbeat").touch()
+                        bridge.reload_config_if_changed()
 
                 hb = asyncio.create_task(heartbeat())
                 try:
@@ -1389,7 +1421,7 @@ def cmd_daemon(_args) -> int:
     if not cfg["owner_c2c_openid"] and not cfg["owner_group_openids"]:
         log("WARN 主人 openid 未配置：私聊将被忽略并记入 "
             "unknown-senders.log，群友 @ 按受限会话处理")
-    bridge = Bridge(cfg)
+    bridge = Bridge(cfg, watch_config=True)
     cleanup_images()
     tm = TokenManager(app_id, app_secret)
     tm.token()  # 启动先验证凭证可用，失败直接报错退出
