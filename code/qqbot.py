@@ -21,6 +21,7 @@
   daemon-stop   停 daemon
   send          被动回复：--session c2c|group --to OPENID --msg-id ID
                 --key 幂等键，正文走 stdin
+  send-image    被动回复图片：--session/--to/--msg-id/--key + --url 或 --file
   health        打印健康状态 JSON（不含任何密钥）
   selftest      全链路自检（连接/心跳/token/队列/去重存储）
 """
@@ -69,6 +70,8 @@ DEFAULT_CONFIG = {
     "guest_image_enabled": True,   # 群友可发图开关；False=仅主人识图
     "instant_no_at_enabled": False,  # 群里不 @ 也能用 /ping /status 秒回
     "ping_reply": "Pong！",        # /ping 秒回文字（可自定义，≤100 字）
+    "group_allowlist": [],         # 指定群开关：非空时只响应这些 group_openid
+    "guest_blocklist": [],         # 群友黑名单：这些 member_openid 一律忽略
 }
 
 
@@ -311,7 +314,13 @@ class PendingQueue:
                 os.replace(self.path, iso)
                 log(f"PENDING_CORRUPT: 隔离为 {iso.name}")
                 msgs = []
-            msgs.append(entry)
+            if entry.get("role") == "owner":
+                # 主人插话优先：排到所有群友消息前面（主人之间保持先后）
+                idx = next((i for i, m in enumerate(msgs)
+                            if m.get("role") != "owner"), len(msgs))
+                msgs.insert(idx, entry)
+            else:
+                msgs.append(entry)
             _atomic_write(self.path, json.dumps(
                 {"msgs": msgs}, ensure_ascii=False) + "\n")
             return len(msgs)
@@ -1016,6 +1025,16 @@ class Bridge:
             log(f"DEDUP {session_type} msg_id 已处理，跳过")
             return None
         role, reason = self.gate.classify(session_type, sender)
+        if session_type == "group" and role == "guest":
+            allow = self.cfg.get("group_allowlist") or []
+            if allow and group_openid not in allow:
+                self._seen.add(msg_id)
+                log("DROP group 不在指定群名单，忽略群友消息")
+                return None
+            if sender in (self.cfg.get("guest_blocklist") or []):
+                self._seen.add(msg_id)
+                log("DROP guest 在黑名单，忽略")
+                return None
         if role == "ignore":
             self._record_unknown(sender)
             log(f"IGNORE stranger c2c openid={sender[:8]}…")
@@ -1243,6 +1262,63 @@ class Sender:
         return {"ok": True, "parts": sent, "error": ""}
 
 
+    def send_image(self, session_type: str, to_openid: str, msg_id: str,
+                   image_url: str = "", image_path: str = "",
+                   key: str = "") -> dict:
+        """官方机器人发图（不用 OneBot）：先上传媒体拿 file_info，
+        再以 msg_type=7 被动回复。image_url 或本地 image_path 二选一。"""
+        _ensure_dirs()
+        if key:
+            ledger = self._load_json(self._ledger_path, {})
+            if key in ledger:
+                return {"ok": True, "parts": 0,
+                        "error": "SEND_ALREADY_SENT"}
+        if session_type == "c2c":
+            base = f"{QQ_API_BASE}/v2/users/{to_openid}"
+        elif session_type == "group":
+            base = f"{QQ_API_BASE}/v2/groups/{to_openid}"
+        else:
+            return {"ok": False, "parts": 0,
+                    "error": f"未知 session_type: {session_type}"}
+        upload = {"file_type": 1, "srv_send_msg": False}
+        if image_url:
+            upload["url"] = image_url
+        elif image_path:
+            data = Path(image_path).read_bytes()
+            if len(data) > MAX_IMAGE_BYTES:
+                return {"ok": False, "parts": 0, "error": "图片超过 10MB"}
+            upload["file_data"] = base64.b64encode(data).decode()
+        else:
+            return {"ok": False, "parts": 0, "error": "未给图片"}
+        headers = {"Authorization": f"QQBot {self.tm.token()}"}
+        try:
+            status, body = self._http_post(
+                f"{base}/files", headers, upload)
+            if status >= 400:
+                return {"ok": False, "parts": 0,
+                        "error": f"上传 HTTP {status}: {body[:200]}"}
+            file_info = json.loads(body).get("file_info", "")
+            if not file_info:
+                return {"ok": False, "parts": 0,
+                        "error": f"上传无 file_info: {body[:200]}"}
+            payload = {"msg_type": 7, "media": {"file_info": file_info},
+                       "msg_id": msg_id,
+                       "msg_seq": self._next_seq(msg_id)}
+            status, body = self._http_post(
+                f"{base}/messages", headers, payload)
+            if status >= 400:
+                return {"ok": False, "parts": 0,
+                        "error": f"发图 HTTP {status}: {body[:200]}"}
+        except Exception as e:
+            return {"ok": False, "parts": 0, "error": f"发图异常: {e}"}
+        if key:
+            ledger = self._load_json(self._ledger_path, {})
+            ledger[key] = int(time.time())
+            if len(ledger) > 1000:
+                ledger = dict(list(ledger.items())[-500:])
+            _atomic_write(self._ledger_path, json.dumps(ledger) + "\n")
+        return {"ok": True, "parts": 1, "error": ""}
+
     def send_active_c2c(self, to_openid: str, text: str) -> dict:
         """主动私聊（无 msg_id，有配额，仅恢复提醒用）。"""
         url = f"{QQ_API_BASE}/v2/users/{to_openid}/messages"
@@ -1271,6 +1347,22 @@ def cmd_send(args) -> int:
               file=sys.stderr)
         return 1
     print(f"SEND_OK parts={result['parts']}")
+    return 0
+
+
+def cmd_send_image(args) -> int:
+    app_id, app_secret = decrypt_secret()
+    sender = Sender(TokenManager(app_id, app_secret))
+    result = sender.send_image(args.session, args.to, args.msg_id,
+                               image_url=args.url, image_path=args.file,
+                               key=args.key)
+    if result["error"] == "SEND_ALREADY_SENT":
+        print("SEND_ALREADY_SENT")
+        return 0
+    if not result["ok"]:
+        print(f"SEND_FAILED {result['error']}", file=sys.stderr)
+        return 1
+    print("SEND_OK parts=1")
     return 0
 
 
@@ -1566,6 +1658,13 @@ def main() -> int:
     sp.add_argument("--to", required=True, help="user_openid 或 group_openid")
     sp.add_argument("--msg-id", required=True, help="被回复消息的 msg_id")
     sp.add_argument("--key", default="", help="幂等键")
+    si = sub.add_parser("send-image")
+    si.add_argument("--session", choices=["c2c", "group"], required=True)
+    si.add_argument("--to", required=True)
+    si.add_argument("--msg-id", required=True)
+    si.add_argument("--key", default="")
+    si.add_argument("--url", default="", help="图片直链")
+    si.add_argument("--file", default="", help="本地图片路径")
     args = ap.parse_args()
     return {
         "init-secret": cmd_init_secret,
@@ -1575,6 +1674,7 @@ def main() -> int:
         "health": cmd_health,
         "selftest": cmd_selftest,
         "send": cmd_send,
+        "send-image": cmd_send_image,
     }[args.cmd](args)
 
 

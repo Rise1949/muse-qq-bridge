@@ -624,3 +624,71 @@ class TestInstantNoAt(unittest.TestCase):
         self.assertEqual(r["instant"], "status")
         # 群友 /status 不 @ 不回
         self.assertIsNone(self.group_msg(b, "GUEST_NA", "n5", "/status"))
+
+
+class TestPriorityAllowBlockSendImage(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-{self.id()}.json")
+
+    def make_bridge(self, **over):
+        cfg = make_cfg(owner_group_openids=["OWNER_GROUP"], **over)
+        return qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-{self.id()}-{len(over)}.json",
+                clock=self.clock))
+
+    def group(self, bridge, sender, msg_id, content="你好", grp="GRP"):
+        return bridge.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": msg_id, "content": content, "group_openid": grp,
+            "author": {"member_openid": sender}})
+
+    def test_owner_jumps_queue(self):
+        b = self.make_bridge()
+        self.group(b, "GUEST_Q1", "q1")
+        self.group(b, "GUEST_Q2", "q2")
+        self.group(b, "OWNER_GROUP", "q3")
+        msgs = json.loads(self.queue.path.read_text())["msgs"]
+        self.assertEqual([m["message_id"] for m in msgs],
+                         ["q3", "q1", "q2"])
+
+    def test_group_allowlist_and_blocklist(self):
+        b = self.make_bridge(group_allowlist=["GRP_OK"],
+                             guest_blocklist=["BAD_GUY"])
+        self.assertIsNone(self.group(b, "GUEST_A", "a1", grp="GRP_NO"))
+        self.assertIsNone(self.group(b, "BAD_GUY", "a2", grp="GRP_OK"))
+        self.assertIsNotNone(self.group(b, "GUEST_A", "a3", grp="GRP_OK"))
+        # 主人不受名单限制
+        self.assertIsNotNone(
+            self.group(b, "OWNER_GROUP", "a4", grp="GRP_NO"))
+
+    def test_send_image_official_api(self):
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI123"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+
+        sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+        r = sender.send_image("group", "GRP", "m1",
+                              image_url="https://example.com/a.png",
+                              key="img1")
+        self.assertTrue(r["ok"])
+        self.assertTrue(calls[0][0].endswith("/v2/groups/GRP/files"))
+        self.assertEqual(calls[0][1]["file_type"], 1)
+        self.assertEqual(calls[1][1]["msg_type"], 7)
+        self.assertEqual(calls[1][1]["media"]["file_info"], "FI123")
+        # 幂等：同 key 不重发
+        r2 = sender.send_image("group", "GRP", "m1",
+                               image_url="https://example.com/a.png",
+                               key="img1")
+        self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
+        self.assertEqual(len(calls), 2)

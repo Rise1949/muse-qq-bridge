@@ -83,12 +83,20 @@ const actions = {
     return { cleared: true };
   },
 
+  // ID 名单清洗：数组或多行文本 → trim/去空/去重/上限 200/单项 128 字
+  function cleanIdList(v) {
+    const arr = Array.isArray(v) ? v : String(v ?? "").split(/\n/);
+    return [...new Set(arr.map((x) => String(x).trim())
+      .filter(Boolean).map((x) => x.slice(0, 128)))].slice(0, 200);
+  }
+
   // 页面保存权限设置：暂存待 Muse 取走写 config 并重启桥
   async saveSettings(ctx, { groupEnabled, recoveryNoticeEnabled,
                             imageEnabled, guestImageEnabled,
                             guestCooldownSecs, guestDailyLimit,
                             guestDailyTotalLimit,
-                            instantNoAtEnabled, pingReply }) {
+                            instantNoAtEnabled, pingReply,
+                            groupAllowlist, guestBlocklist }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
       const n = Number(v);
@@ -108,6 +116,8 @@ const actions = {
         num(guestDailyTotalLimit, 1, 10000, "全体每日上限"),
       instant_no_at_enabled: !!instantNoAtEnabled,
       ping_reply: (String(pingReply ?? "").trim() || "Pong！").slice(0, 100),
+      group_allowlist: cleanIdList(groupAllowlist),
+      guest_blocklist: cleanIdList(guestBlocklist),
     };
     await store.set("stagedSettings",
       { settings, savedAt: new Date().toISOString() });
