@@ -87,7 +87,8 @@ const actions = {
   async saveSettings(ctx, { groupEnabled, recoveryNoticeEnabled,
                             imageEnabled, guestImageEnabled,
                             guestCooldownSecs, guestDailyLimit,
-                            guestDailyTotalLimit }) {
+                            guestDailyTotalLimit,
+                            instantNoAtEnabled, pingReply }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
       const n = Number(v);
@@ -105,6 +106,8 @@ const actions = {
       guest_daily_limit: num(guestDailyLimit, 1, 10000, "每人每日上限"),
       guest_daily_total_limit:
         num(guestDailyTotalLimit, 1, 10000, "全体每日上限"),
+      instant_no_at_enabled: !!instantNoAtEnabled,
+      ping_reply: (String(pingReply ?? "").trim() || "Pong！").slice(0, 100),
     };
     await store.set("stagedSettings",
       { settings, savedAt: new Date().toISOString() });
