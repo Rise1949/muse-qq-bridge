@@ -500,7 +500,7 @@ def event_structure_summary(event: str, data: dict) -> str:
             if isinstance(m, dict):
                 mention_flags.append({
                     "keys": sorted(m.keys()),
-                    "is_you": bool(m.get("is_you") or m.get("is_bot")),
+                    "is_you": bool(m.get("is_you")),
                     "bot": bool(m.get("bot"))})
     content = data.get("content") or ""
     summary = {
@@ -531,7 +531,9 @@ def mentions_bot(data: dict, bot_openid: str = "") -> bool:
         for m in mentions:
             if not isinstance(m, dict):
                 continue
-            if m.get("is_you") or m.get("is_bot") or m.get("bot"):
+            # is_you 才表示 @ 的是本机器人；bot/is_bot 只表示对方是机器人，
+            # 群里 @ 其他机器人（如 MC小助手）时也会为真，不能据此入队。
+            if m.get("is_you"):
                 return True
             if bot_openid and bot_openid in (
                     m.get("id"), m.get("member_openid"),

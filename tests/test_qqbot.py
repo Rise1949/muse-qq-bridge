@@ -448,6 +448,10 @@ class TestImages(unittest.TestCase):
             {"content": "<@BOT1> hi"}, "BOT1"))
         self.assertFalse(qqbot.mentions_bot(
             {"content": "<@OTHER> hi"}, "BOT1"))
+        # @ 其他机器人：bot/is_bot 为真但 is_you 为假，不能误触发
+        self.assertFalse(qqbot.mentions_bot(
+            {"mentions": [{"id": "OTHERBOT", "is_you": False,
+                           "bot": True, "is_bot": True}]}, "BOT1"))
         self.assertFalse(qqbot.mentions_bot({"content": "hi"}, ""))
 
     def test_event_structure_summary_is_safe(self):
