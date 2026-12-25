@@ -576,3 +576,51 @@ class TestInstantAndSeen(unittest.TestCase):
         self.assertEqual(qqbot.instant_command("/status"), "status")
         self.assertEqual(qqbot.instant_command("/ping 一下"), "")
         self.assertEqual(qqbot.instant_command("你好"), "")
+
+
+class TestInstantNoAt(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-{self.id()}.json")
+        self.sent = []
+
+        def fake_send(session, to, msg_id, text, key=""):
+            self.sent.append((session, to, msg_id, text, key))
+            return {"ok": True, "parts": 1, "error": ""}
+
+        self.fake_send = fake_send
+
+    def make_bridge(self, **over):
+        cfg = make_cfg(owner_group_openids=["OWNER_GROUP"], **over)
+        return qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            instant_sender=self.fake_send,
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-{self.id()}-{len(over)}.json",
+                clock=self.clock))
+
+    def group_msg(self, bridge, sender, msg_id, content):
+        return bridge.handle_event("GROUP_MESSAGE_CREATE", {
+            "id": msg_id, "content": content, "group_openid": "GRP",
+            "author": {"member_openid": sender}})
+
+    def test_no_at_off_by_default(self):
+        b = self.make_bridge()
+        self.assertIsNone(self.group_msg(b, "GUEST_NA", "n1", "/ping"))
+        self.assertEqual(self.sent, [])
+
+    def test_no_at_ping_custom_reply_and_cooldown(self):
+        b = self.make_bridge(instant_no_at_enabled=True,
+                             ping_reply="在呢！")
+        r = self.group_msg(b, "GUEST_NA", "n2", "/ping")
+        self.assertEqual(r["instant"], "ping")
+        self.assertEqual(self.sent[0][3], "在呢！")
+        # 60 秒内第二次静默
+        self.assertIsNone(self.group_msg(b, "GUEST_NA", "n3", "/ping"))
+        self.assertEqual(len(self.sent), 1)
+        # 主人不受冷却，/status 不 @ 可用
+        r = self.group_msg(b, "OWNER_GROUP", "n4", "/status")
+        self.assertEqual(r["instant"], "status")
+        # 群友 /status 不 @ 不回
+        self.assertIsNone(self.group_msg(b, "GUEST_NA", "n5", "/status"))

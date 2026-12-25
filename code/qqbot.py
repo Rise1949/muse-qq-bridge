@@ -67,6 +67,8 @@ DEFAULT_CONFIG = {
     "recovery_notice_enabled": True,  # 断线恢复后主动提醒主人开关
     "image_enabled": True,         # 图片识图总开关；False=不下载不接力
     "guest_image_enabled": True,   # 群友可发图开关；False=仅主人识图
+    "instant_no_at_enabled": False,  # 群里不 @ 也能用 /ping /status 秒回
+    "ping_reply": "Pong！",        # /ping 秒回文字（可自定义，≤100 字）
 }
 
 
@@ -895,6 +897,7 @@ class Bridge:
         self._image_fetcher = image_fetcher
         self._seen = seen_store or SeenStore(clock=clock)
         self.instant_sender = instant_sender  # /ping /status 秒回发送器
+        self._instant_last = {}  # 群友秒回冷却 sender -> ts（60 秒）
         # 机器人自身 id：识别「全部消息」里 @ 自己用；READY/API 学到后落盘
         self.bot_openid = bot_openid if bot_openid is not None \
             else load_bot_id()
@@ -919,12 +922,38 @@ class Bridge:
         record_context_after = False
         if event == "GROUP_MESSAGE_CREATE" and \
                 not mentions_bot(data, self.bot_openid):
-            # 群全部消息权限：非 @ 消息只记上下文，不回复不唤醒
+            # 群全部消息权限：非 @ 消息默认只记上下文，不回复不唤醒；
+            # 开启 instant_no_at_enabled 后，/ping（群友带 60 秒冷却）
+            # 与主人 /status 可不 @ 秒回。
             author = data.get("author") or {}
+            sender0 = author.get("member_openid", "")
+            content0 = (data.get("content") or "").strip()
+            cmd0 = instant_command(content0)
+            if (cmd0 and self.instant_sender is not None
+                    and self.cfg.get("instant_no_at_enabled")
+                    and self.cfg.get("group_enabled", True)
+                    and data.get("id") and sender0
+                    and data["id"] not in self._seen):
+                role0, _ = self.gate.classify("group", sender0)
+                if cmd0 == "ping" or role0 == "owner":
+                    if role0 == "guest" and \
+                            not self._instant_cooldown_ok(sender0):
+                        self._seen.add(data["id"])
+                        record_group_context(
+                            data.get("group_openid", ""), sender0, content0)
+                        return None
+                    self._seen.add(data["id"])
+                    r = self.instant_sender(
+                        "group", data.get("group_openid", ""), data["id"],
+                        self._instant_text(cmd0),
+                        key=f"instant:{data['id']}")
+                    log(f"INSTANT_NO_AT {cmd0} role={role0} "
+                        f"{'ok' if r.get('ok') else 'fail'}")
+                    record_group_context(
+                        data.get("group_openid", ""), sender0, content0)
+                    return {"instant": cmd0, "message_id": data["id"]}
             record_group_context(
-                data.get("group_openid", ""),
-                author.get("member_openid", ""),
-                (data.get("content") or "").strip())
+                data.get("group_openid", ""), sender0, content0)
             return None
         if event in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
             # GROUP_MESSAGE_CREATE 里 @ 机器人的消息与 GROUP_AT 同等处理；
@@ -965,6 +994,10 @@ class Bridge:
             # 秒回指令：桥自己回，不入队不唤醒不吃群友额度。
             # /status 含队列信息，仅主人可用；群友发 /status 按普通消息走。
             if cmd == "ping" or role == "owner":
+                if role == "guest" and not self._instant_cooldown_ok(sender):
+                    self._seen.add(msg_id)
+                    log("INSTANT_COOLDOWN guest ping 冷却中，静默")
+                    return None
                 self._seen.add(msg_id)
                 to = group_openid if session_type == "group" else sender
                 text = self._instant_text(cmd)
@@ -1042,9 +1075,18 @@ class Bridge:
                                  (data.get("content") or "").strip())
         return entry
 
+    def _instant_cooldown_ok(self, sender: str) -> bool:
+        now = self._clock()
+        last = self._instant_last.get(sender, 0)
+        if now - last < 60:
+            return False
+        self._instant_last[sender] = now
+        return True
+
     def _instant_text(self, cmd: str) -> str:
         if cmd == "ping":
-            return "Pong！"
+            text = str(self.cfg.get("ping_reply") or "Pong！").strip()
+            return (text or "Pong！")[:100]
         status = {}
         try:
             status = json.loads(
