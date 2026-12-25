@@ -79,7 +79,11 @@ class TestEvents(unittest.TestCase):
             Path(TMP) / "state" / f"pending-{self.id()}.json")
         cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
                        owner_group_openids=["OWNER_GROUP"])
-        self.bridge = qqbot.Bridge(cfg, queue=self.queue, clock=self.clock)
+        self.bridge = qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-{self.id()}.json",
+                clock=self.clock))
 
     def c2c(self, sender, msg_id="m1", content="你好"):
         return self.bridge.handle_event("C2C_MESSAGE_CREATE", {
@@ -508,3 +512,67 @@ class TestImages(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInstantAndSeen(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-{self.id()}.json")
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
+                       owner_group_openids=["OWNER_GROUP"])
+        self.sent = []
+
+        def fake_send(session, to, msg_id, text, key=""):
+            self.sent.append((session, to, msg_id, text, key))
+            return {"ok": True, "parts": 1, "error": ""}
+
+        self.seen_path = Path(TMP) / "data" / f"seen-{self.id()}.json"
+        self.bridge = qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            instant_sender=fake_send,
+            seen_store=qqbot.SeenStore(self.seen_path, clock=self.clock))
+
+    def group(self, sender, msg_id, content):
+        return self.bridge.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": msg_id, "content": content, "group_openid": "GRP",
+            "author": {"member_openid": sender},
+            "timestamp": "2026-12-26T02:30:00+08:00"})
+
+    def test_guest_ping_instant_no_queue_no_quota(self):
+        r = self.group("GUEST_PING", "p1", "<@BOT> /ping")
+        self.assertEqual(r["instant"], "ping")
+        self.assertEqual(self.queue.count(), 0)
+        self.assertIn("pong", self.sent[0][3])
+        # 不吃群友冷却：紧接着正常消息仍可入队
+        r2 = self.group("GUEST_PING", "p2", "你好")
+        self.assertIsNotNone(r2)
+        self.assertEqual(self.queue.count(), 1)
+
+    def test_owner_status_instant_guest_status_queued(self):
+        r = self.group("OWNER_GROUP", "s1", "/status")
+        self.assertEqual(r["instant"], "status")
+        self.assertIn("QQ桥状态", self.sent[0][3])
+        r2 = self.group("GUEST_STATUS", "s2", "/status")
+        self.assertNotIn("instant", r2)  # 群友 /status 按普通消息入队
+        self.assertEqual(self.queue.count(), 1)
+
+    def test_seen_persists_across_restart(self):
+        self.group("OWNER_GROUP", "d1", "你好")
+        self.assertEqual(self.queue.count(), 1)
+        # 模拟重启：新 Bridge + 同一 seen 文件，重投同一 msg_id 不重复入队
+        cfg = make_cfg(owner_group_openids=["OWNER_GROUP"])
+        bridge2 = qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            seen_store=qqbot.SeenStore(self.seen_path, clock=self.clock))
+        r = bridge2.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": "d1", "content": "你好", "group_openid": "GRP",
+            "author": {"member_openid": "OWNER_GROUP"}})
+        self.assertIsNone(r)
+        self.assertEqual(self.queue.count(), 1)
+
+    def test_instant_command_parsing(self):
+        self.assertEqual(qqbot.instant_command("<@x> /PING "), "ping")
+        self.assertEqual(qqbot.instant_command("/status"), "status")
+        self.assertEqual(qqbot.instant_command("/ping 一下"), "")
+        self.assertEqual(qqbot.instant_command("你好"), "")

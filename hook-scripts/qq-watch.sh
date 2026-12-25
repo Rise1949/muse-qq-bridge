@@ -36,18 +36,33 @@ queue_count() {
   jq '[.msgs[]?] | length' "$path" 2>/dev/null || echo 0
 }
 
-# 崩溃恢复：processing 超 10 分钟无人续租且 pending 为空，退回 pending。
-# 用 ctime 判认领时间（mv 刷新 ctime、保留 mtime），同微信桥语义。
+# 崩溃恢复（孤儿回收）：processing 超 10 分钟无人续租即视为 worker 已死，
+# 其消息合并回 pending 头部（按 message_id 去重），pending 非空也照样回收，
+# 避免新消息进来后孤儿批次永久卡死。用 ctime 判认领时间（mv 刷新 ctime、
+# 保留 mtime），同微信桥语义。
 pending_msgs=$(queue_count "$PENDING")
 if [ "$pending_msgs" = "-1" ]; then
   wake "pending_corrupt" "{}"
+  pending_msgs=0
 fi
-if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] \
+if [ -f "$PROC" ] \
     && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
   proc_mtime=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
   if [ $((NOW - proc_mtime)) -ge 60 ]; then
-    mv "$PROC" "$PENDING"
-    log "recovered stale processing file to pending"
+    if [ "${pending_msgs:-0}" -eq 0 ]; then
+      mv "$PROC" "$PENDING"
+    else
+      tmp="$PENDING.merge.$$"
+      if jq -s '{msgs: ((.[0].msgs // []) + (.[1].msgs // [])
+                | unique_by(.message_id))}' "$PROC" "$PENDING" > "$tmp" \
+          && mv "$tmp" "$PENDING"; then
+        rm -f "$PROC"
+      else
+        rm -f "$tmp"
+        log "orphan merge failed, keeping processing file"
+      fi
+    fi
+    log "recovered stale processing (orphan) into pending"
     pending_msgs=$(queue_count "$PENDING")
   fi
 fi

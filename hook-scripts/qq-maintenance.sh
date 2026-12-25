@@ -73,4 +73,28 @@ if [ -s "$PENDING" ] && [ ! -f "$PROC" ] \
   fi
 fi
 
+# 全链路自检：每 30 分钟跑一次 selftest（连接/心跳/token/队列/去重存储），
+# 不只看进程活着。失败才 wake 告警，1 小时内不重复。纯脚本零额度。
+SELFTEST_STATE=$DATA/selftest-state.json
+last_selftest=0
+last_selftest_alert=0
+if [ -s "$SELFTEST_STATE" ]; then
+  last_selftest=$(jq -r '.last_run // 0' "$SELFTEST_STATE" 2>/dev/null || echo 0)
+  last_selftest_alert=$(jq -r '.last_alert // 0' "$SELFTEST_STATE" 2>/dev/null || echo 0)
+fi
+if [ $((NOW - last_selftest)) -ge 1800 ] && [ "$daemon_ok" = "1" ]; then
+  if selftest_out=$("$BRIDGE/run-qq.sh" selftest 2>/dev/null); then
+    printf '{"last_run":%s,"last_alert":%s,"ok":true}\n' \
+      "$NOW" "$last_selftest_alert" > "$SELFTEST_STATE.tmp.$$" \
+      && mv "$SELFTEST_STATE.tmp.$$" "$SELFTEST_STATE"
+  else
+    printf '{"last_run":%s,"last_alert":%s,"ok":false}\n' \
+      "$NOW" "$NOW" > "$SELFTEST_STATE.tmp.$$" \
+      && mv "$SELFTEST_STATE.tmp.$$" "$SELFTEST_STATE"
+    if [ $((NOW - last_selftest_alert)) -ge 3600 ]; then
+      wake "selftest_failed" "{\"detail\":$(printf '%s' "${selftest_out:-{}}" | jq -c . 2>/dev/null || echo '{}')}"
+    fi
+  fi
+fi
+
 silent "ok"

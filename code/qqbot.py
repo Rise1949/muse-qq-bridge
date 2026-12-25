@@ -22,6 +22,7 @@
   send          被动回复：--session c2c|group --to OPENID --msg-id ID
                 --key 幂等键，正文走 stdin
   health        打印健康状态 JSON（不含任何密钥）
+  selftest      全链路自检（连接/心跳/token/队列/去重存储）
 """
 import argparse
 import base64
@@ -318,6 +319,53 @@ class PendingQueue:
             return len(self._read())
         except (ValueError, OSError):
             return -1
+
+
+SEEN_PATH = DATA / "seen-msgs.json"
+SEEN_KEEP_SECS = 24 * 3600  # 去重记录保留 24 小时（跨重启有效）
+
+
+class SeenStore:
+    """已处理 msg_id 持久化去重：网关重投/Resume 重放跨重启也不重复入队。"""
+
+    def __init__(self, path=None, clock=time.time):
+        self.path = Path(path) if path else SEEN_PATH
+        self._clock = clock
+        self._seen = self._load()
+
+    def _load(self) -> dict:
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {str(k): float(v) for k, v in d.items()}
+        except (ValueError, OSError, TypeError):
+            pass
+        return {}
+
+    def _prune(self, now):
+        self._seen = {k: v for k, v in self._seen.items()
+                      if now - v < SEEN_KEEP_SECS}
+
+    def __contains__(self, msg_id):
+        self._prune(self._clock())
+        return msg_id in self._seen
+
+    def add(self, msg_id):
+        now = self._clock()
+        self._prune(now)
+        self._seen[msg_id] = now
+        _ensure_dirs()
+        _atomic_write(self.path, json.dumps(self._seen) + "\n")
+
+
+def instant_command(content: str) -> str:
+    """识别桥侧秒回指令（不唤醒 Muse、不吃额度）。返回指令名或空串。"""
+    text = re.sub(r"<@[^>]+>", "", content or "").strip().lower()
+    if text in ("/ping", "ping"):
+        return "ping"
+    if text in ("/status", "status"):
+        return "status"
+    return ""
 
 
 # ---------------------------------------------------------------- 权限/限流
@@ -838,13 +886,15 @@ def cleanup_images(image_dir=None, clock=time.time,
 
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
-                 image_fetcher=None, bot_openid=None):
+                 image_fetcher=None, bot_openid=None,
+                 instant_sender=None, seen_store=None):
         self.cfg = cfg if cfg is not None else load_config()
         self.queue = queue or PendingQueue()
         self.gate = Gatekeeper(self.cfg, clock=clock)
         self._clock = clock
         self._image_fetcher = image_fetcher
-        self._seen = {}  # msg_id -> ts，去重（内存，重启后靠队列侧幂等）
+        self._seen = seen_store or SeenStore(clock=clock)
+        self.instant_sender = instant_sender  # /ping /status 秒回发送器
         # 机器人自身 id：识别「全部消息」里 @ 自己用；READY/API 学到后落盘
         self.bot_openid = bot_openid if bot_openid is not None \
             else load_bot_id()
@@ -901,9 +951,7 @@ class Bridge:
             log(f"DROP {event}: 缺 msg_id/sender")
             return None
         now = self._clock()
-        # 去重：同一 msg_id 只入队一次（网关重投/resume 重放）
-        self._seen = {k: v for k, v in self._seen.items()
-                      if now - v < 3600}
+        # 去重：同一 msg_id 只处理一次（持久化，跨重启有效）
         if msg_id in self._seen:
             log(f"DEDUP {session_type} msg_id 已处理，跳过")
             return None
@@ -912,12 +960,29 @@ class Bridge:
             self._record_unknown(sender)
             log(f"IGNORE stranger c2c openid={sender[:8]}…")
             return None
+        cmd = instant_command(content)
+        if cmd and self.instant_sender is not None:
+            # 秒回指令：桥自己回，不入队不唤醒不吃群友额度。
+            # /status 含队列信息，仅主人可用；群友发 /status 按普通消息走。
+            if cmd == "ping" or role == "owner":
+                self._seen.add(msg_id)
+                to = group_openid if session_type == "group" else sender
+                text = self._instant_text(cmd)
+                r = self.instant_sender(session_type, to, msg_id, text,
+                                        key=f"instant:{msg_id}")
+                log(f"INSTANT {cmd} role={role} "
+                    f"{'ok' if r.get('ok') else 'fail: ' + str(r.get('error'))}")
+                if record_context_after:
+                    record_group_context(
+                        group_openid, sender,
+                        (data.get("content") or "").strip())
+                return {"instant": cmd, "message_id": msg_id}
         if role == "guest":
             allowed, why = self.gate.guest_allowed(sender)
             if not allowed:
                 log(f"GUEST_LIMIT {why} openid={sender[:8]}…")
                 return None
-        self._seen[msg_id] = now
+        self._seen.add(msg_id)
         # 图片附件：权限/限流通过后才下载（陌生人、超限群友不落盘）。
         # 群友图片消息与文字同样计入上面的冷却/每日上限。
         images, image_urls, img_failed = [], [], 0
@@ -976,6 +1041,25 @@ class Bridge:
             record_group_context(group_openid, sender,
                                  (data.get("content") or "").strip())
         return entry
+
+    def _instant_text(self, cmd: str) -> str:
+        if cmd == "ping":
+            return "pong（桥在线）"
+        status = {}
+        try:
+            status = json.loads(
+                (DATA / "daemon-status.json").read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            pass
+        hb = DATA / "daemon-heartbeat"
+        hb_age = int(self._clock() - hb.stat().st_mtime) \
+            if hb.exists() else -1
+        stats = image_stats_today(clock=self._clock)
+        return ("【QQ桥状态】\n"
+                f"连接：{status.get('state', '未知')}\n"
+                f"心跳：{hb_age} 秒前\n"
+                f"队列积压：{self.queue.count()} 条\n"
+                f"今日识图：{stats.get('count', 0)} 张")
 
     def _record_unknown(self, openid: str):
         """陌生私聊只记 openid（供首次绑定人工核对），不记正文。"""
@@ -1267,6 +1351,7 @@ def cmd_daemon(_args) -> int:
     cleanup_images()
     tm = TokenManager(app_id, app_secret)
     tm.token()  # 启动先验证凭证可用，失败直接报错退出
+    bridge.instant_sender = Sender(tm).send  # /ping /status 秒回
     if not bridge.bot_openid:
         bridge.set_bot_id(fetch_bot_id(tm))
     _write_status("starting")
@@ -1324,6 +1409,45 @@ def cmd_daemon_stop(_args) -> int:
     return 0
 
 
+def cmd_selftest(_args) -> int:
+    """全链路自检：daemon 连接/心跳、token 可用、队列与去重存储可读写。
+    纯脚本检查，不唤醒 Muse、不往 QQ 发消息。"""
+    _ensure_dirs()
+    checks = {}
+    status = {}
+    try:
+        status = json.loads(
+            (DATA / "daemon-status.json").read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        pass
+    checks["daemon_connected"] = status.get("state") == "connected"
+    hb = DATA / "daemon-heartbeat"
+    hb_age = int(time.time() - hb.stat().st_mtime) if hb.exists() else -1
+    checks["heartbeat_fresh"] = 0 <= hb_age < 180
+    checks["daemon_pid_alive"] = daemon_pid() is not None
+    try:
+        app_id, app_secret = decrypt_secret()
+        TokenManager(app_id, app_secret).token()
+        checks["token_ok"] = True
+    except Exception:
+        checks["token_ok"] = False
+    try:
+        checks["queue_readable"] = PendingQueue().count() >= 0
+    except Exception:
+        checks["queue_readable"] = False
+    try:
+        SeenStore()
+        checks["seen_store_readable"] = True
+    except Exception:
+        checks["seen_store_readable"] = False
+    ok = all(checks.values())
+    print(json.dumps({"ok": ok, "checks": checks,
+                      "heartbeat_age_secs": hb_age,
+                      "pending_count": PendingQueue().count()},
+                     ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def cmd_health(_args) -> int:
     _ensure_dirs()
     cfg = load_config()
@@ -1362,6 +1486,7 @@ def main() -> int:
     sub.add_parser("daemon-start")
     sub.add_parser("daemon-stop")
     sub.add_parser("health")
+    sub.add_parser("selftest")
     sp = sub.add_parser("send")
     sp.add_argument("--session", choices=["c2c", "group"], required=True)
     sp.add_argument("--to", required=True, help="user_openid 或 group_openid")
@@ -1374,6 +1499,7 @@ def main() -> int:
         "daemon-start": cmd_daemon_start,
         "daemon-stop": cmd_daemon_stop,
         "health": cmd_health,
+        "selftest": cmd_selftest,
         "send": cmd_send,
     }[args.cmd](args)
 
