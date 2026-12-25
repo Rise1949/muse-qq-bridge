@@ -72,6 +72,8 @@ DEFAULT_CONFIG = {
     "ping_reply": "Pong！",        # /ping 秒回文字（可自定义，≤100 字）
     "group_allowlist": [],         # 指定群开关：非空时只响应这些 group_openid
     "guest_blocklist": [],         # 群友黑名单：这些 member_openid 一律忽略
+    "guest_image_daily_limit": 5,        # 群友每人每日识图上限（张，0=不限）
+    "guest_image_daily_total_limit": 20,  # 群友全体每日识图上限（张，0=不限）
 }
 
 
@@ -438,11 +440,41 @@ class Gatekeeper:
         if st["total"] >= self.cfg["guest_daily_total_limit"]:
             return False, "daily_total_limit"
         st["last_at"][sender_openid] = now
+        # 识图计数与文字计数同文件、按天重置（旧状态缺字段时补齐）
+        st.setdefault("img_per_user", {})
+        st.setdefault("img_total", 0)
         st["per_user"][sender_openid] = \
             st["per_user"].get(sender_openid, 0) + 1
         st["total"] += 1
         self._save_state(st)
         return True, ""
+
+    def guest_image_quota(self, sender_openid: str, want: int) -> int:
+        """群友识图单独额度：返回本次允许识图的张数（0..want），
+        并把允许的张数记账。0 配置=不限。"""
+        now = self._clock()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        st = self._load_state()
+        if st.get("day") != day:
+            st = {"day": day, "per_user": {}, "total": 0,
+                  "last_at": st.get("last_at", {}),
+                  "img_per_user": {}, "img_total": 0}
+        st.setdefault("img_per_user", {})
+        st.setdefault("img_total", 0)
+        allow = want
+        per = int(self.cfg.get("guest_image_daily_limit", 5) or 0)
+        if per > 0:
+            allow = min(allow, max(
+                0, per - st["img_per_user"].get(sender_openid, 0)))
+        total = int(self.cfg.get("guest_image_daily_total_limit", 20) or 0)
+        if total > 0:
+            allow = min(allow, max(0, total - st["img_total"]))
+        if allow > 0:
+            st["img_per_user"][sender_openid] = \
+                st["img_per_user"].get(sender_openid, 0) + allow
+            st["img_total"] += allow
+            self._save_state(st)
+        return allow
 
 
 # ---------------------------------------------------------------- 事件处理
@@ -1079,6 +1111,14 @@ class Bridge:
                     "但识图未开启，未下载未接力；请文字回复提示识图未开启]")
             content = f"{content}\n{note}" if content else note
             atts = []
+        img_quota_cut = 0
+        if atts and role == "guest" and image_allowed:
+            want = min(len(atts), MAX_IMAGES_PER_MSG)
+            allowed_n = self.gate.guest_image_quota(sender, want)
+            img_quota_cut = want - allowed_n
+            if img_quota_cut:
+                log(f"IMG_QUOTA guest 识图额度不足，砍 {img_quota_cut} 张")
+            atts = atts[:allowed_n]
         for att in atts[:MAX_IMAGES_PER_MSG]:
             p, why = download_image_detailed(
                 att["url"], fetcher=self._image_fetcher, clock=self._clock)
@@ -1094,6 +1134,11 @@ class Bridge:
                 "本地下载成功" if images and not image_urls else
                 "接力看图" if image_urls and not images else
                 "本地下载+接力看图", clock=self._clock)
+        if img_quota_cut:
+            note = (f"[群友今日识图额度不足，有 {img_quota_cut} 张图未识图；"
+                    "请文字回复告知：今天的识图额度用完了，明天再发吧；"
+                    "消息里的文字部分照常回答]")
+            content = f"{content}\n{note}" if content else note
         if images and not content:
             content = "[图片]"
         if img_failed:

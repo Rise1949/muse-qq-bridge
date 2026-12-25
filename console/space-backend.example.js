@@ -96,7 +96,9 @@ const actions = {
                             guestCooldownSecs, guestDailyLimit,
                             guestDailyTotalLimit,
                             instantNoAtEnabled, pingReply,
-                            groupAllowlist, guestBlocklist }) {
+                            groupAllowlist, guestBlocklist,
+                            guestImageDailyLimit,
+                            guestImageDailyTotalLimit }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
       const n = Number(v);
@@ -118,6 +120,10 @@ const actions = {
       ping_reply: (String(pingReply ?? "").trim() || "Pong！").slice(0, 100),
       group_allowlist: cleanIdList(groupAllowlist),
       guest_blocklist: cleanIdList(guestBlocklist),
+      guest_image_daily_limit:
+        num(guestImageDailyLimit ?? 5, 0, 1000, "每人识图上限"),
+      guest_image_daily_total_limit:
+        num(guestImageDailyTotalLimit ?? 20, 0, 10000, "全体识图上限"),
     };
     await store.set("stagedSettings",
       { settings, savedAt: new Date().toISOString() });

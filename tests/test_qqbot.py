@@ -692,3 +692,23 @@ class TestPriorityAllowBlockSendImage(unittest.TestCase):
                                key="img1")
         self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
         self.assertEqual(len(calls), 2)
+
+
+class TestGuestImageQuota(unittest.TestCase):
+    def test_quota_per_user_and_total(self):
+        clock = FakeClock()
+        cfg = make_cfg(guest_image_daily_limit=2,
+                       guest_image_daily_total_limit=3)
+        gate = qqbot.Gatekeeper(cfg, clock=clock)
+        gate._state_path = Path(TMP) / "data" / "gate-img.json"
+        self.assertEqual(gate.guest_image_quota("G1", 4), 2)
+        self.assertEqual(gate.guest_image_quota("G1", 1), 0)
+        self.assertEqual(gate.guest_image_quota("G2", 4), 1)
+        self.assertEqual(gate.guest_image_quota("G3", 1), 0)
+
+    def test_quota_zero_unlimited(self):
+        cfg = make_cfg(guest_image_daily_limit=0,
+                       guest_image_daily_total_limit=0)
+        gate = qqbot.Gatekeeper(cfg, clock=FakeClock())
+        gate._state_path = Path(TMP) / "data" / "gate-img2.json"
+        self.assertEqual(gate.guest_image_quota("G1", 4), 4)
