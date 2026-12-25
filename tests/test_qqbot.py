@@ -543,7 +543,7 @@ class TestInstantAndSeen(unittest.TestCase):
         r = self.group("GUEST_PING", "p1", "<@BOT> /ping")
         self.assertEqual(r["instant"], "ping")
         self.assertEqual(self.queue.count(), 0)
-        self.assertIn("pong", self.sent[0][3])
+        self.assertEqual(self.sent[0][3], "Pong！")
         # 不吃群友冷却：紧接着正常消息仍可入队
         r2 = self.group("GUEST_PING", "p2", "你好")
         self.assertIsNotNone(r2)

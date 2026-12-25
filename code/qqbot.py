@@ -1044,7 +1044,7 @@ class Bridge:
 
     def _instant_text(self, cmd: str) -> str:
         if cmd == "ping":
-            return "pong（桥在线）"
+            return "Pong！"
         status = {}
         try:
             status = json.loads(
