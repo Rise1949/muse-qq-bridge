@@ -56,6 +56,13 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 单图上限 10MB
 MAX_IMAGES_PER_MSG = 4  # 单条消息最多下载图片数
 IMAGE_KEEP_DAYS = 7  # 旧图片保留天数
 IMAGE_KEEP_MAX = 200  # 图片最多保留张数
+# 网关加固：握手/Hello/发送/收帧全设超时，任一环节卡死都断开重连，
+# 不让进程活着但连接假死（看门狗只能靠心跳过期杀进程兜底）。
+WS_OPEN_TIMEOUT = 20      # WebSocket 握手超时（秒）
+WS_HELLO_TIMEOUT = 20     # 等网关 Hello(op10) 超时（秒）
+WS_SEND_TIMEOUT = 10      # Identify/Resume/心跳发送超时（秒）
+WS_RECV_TIMEOUT_FACTOR = 3  # 无帧超时 = 心跳间隔 × 此倍数（下限 90 秒）
+HEARTBEAT_STALE_SECS = 180  # 心跳过期阈值：超过且进程够老，看门狗杀掉重拉
 
 DEFAULT_CONFIG = {
     "owner_c2c_openid": "",        # 主人私聊 user_openid（人工填）
@@ -1440,6 +1447,7 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
         except Exception:
             pass
     rapid = 0
+    attempt = 0  # 累计重连次数，只为日志可观测
     # 恢复提醒：启动时心跳已停 >3 分钟且 Resume 没补上，主动提醒主人
     _hb = DATA / "daemon-heartbeat"
     _gap = 0
@@ -1451,39 +1459,70 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
     while True:
         connected_at = time.monotonic()
         try:
+            if attempt:
+                log(f"正在重连网关（第 {attempt} 次，"
+                    f"{'Resume' if session_id else 'Identify'}）")
             token = tm.token()
             async with websockets.connect(
                     QQ_WS_URL, ping_interval=None, ping_timeout=None,
-                    open_timeout=20, close_timeout=5) as ws:
+                    open_timeout=WS_OPEN_TIMEOUT, close_timeout=5) as ws:
                 heartbeat_interval = 30.0
-                hello = json.loads(await ws.recv())
+                # Hello 也设超时：握手成功但对端不发 Hello 时不许无限等
+                hello = json.loads(await asyncio.wait_for(
+                    ws.recv(), timeout=WS_HELLO_TIMEOUT))
                 if hello.get("op") == 10:
                     heartbeat_interval = \
                         hello["d"]["heartbeat_interval"] / 1000.0
                 if session_id:
-                    await ws.send(json.dumps({"op": 6, "d": {
+                    await asyncio.wait_for(ws.send(json.dumps({"op": 6, "d": {
                         "token": f"QQBot {token}",
-                        "session_id": session_id, "seq": last_seq}}))
+                        "session_id": session_id, "seq": last_seq}})),
+                        timeout=WS_SEND_TIMEOUT)
                 else:
-                    await ws.send(json.dumps({"op": 2, "d": {
+                    await asyncio.wait_for(ws.send(json.dumps({"op": 2, "d": {
                         "token": f"QQBot {token}",
                         "intents": INTENT_GROUP_AND_C2C,
                         "shard": [0, 1],
                         "properties": {"$os": "linux",
                                        "$browser": "qq-bridge",
-                                       "$device": "qq-bridge"}}}))
+                                       "$device": "qq-bridge"}}})),
+                        timeout=WS_SEND_TIMEOUT)
 
                 async def heartbeat():
-                    while True:
-                        await asyncio.sleep(heartbeat_interval)
-                        await ws.send(json.dumps(
-                            {"op": 1, "d": last_seq}))
-                        (DATA / "daemon-heartbeat").touch()
-                        bridge.reload_config_if_changed()
+                    try:
+                        while True:
+                            await asyncio.sleep(heartbeat_interval)
+                            await asyncio.wait_for(ws.send(json.dumps(
+                                {"op": 1, "d": last_seq})),
+                                timeout=WS_SEND_TIMEOUT)
+                            (DATA / "daemon-heartbeat").touch()
+                            bridge.reload_config_if_changed()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        # 心跳发不出去 = 连接已假死，主动断开走重连，
+                        # 别让主循环在 recv 上无限等、只剩看门狗杀进程。
+                        log(f"心跳发送失败，断开重连: "
+                            f"{type(e).__name__}: {e}")
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
 
                 hb = asyncio.create_task(heartbeat())
+                # 收帧超时：正常每心跳间隔必有 ACK(op11)，
+                # 超过 3 个间隔无任何帧判定连接卡死，断开重连。
+                recv_timeout = max(
+                    90.0, heartbeat_interval * WS_RECV_TIMEOUT_FACTOR)
                 try:
-                    async for raw in ws:
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(
+                                ws.recv(), timeout=recv_timeout)
+                        except asyncio.TimeoutError:
+                            log(f"网关 {recv_timeout:.0f} 秒无帧，"
+                                "判定连接卡死，断开重连")
+                            break
                         payload = json.loads(raw)
                         if payload.get("s") is not None:
                             last_seq = payload["s"]
@@ -1535,7 +1574,9 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
                 finally:
                     hb.cancel()
         except Exception as e:
-            log(f"网关连接异常: {type(e).__name__}: {e}")
+            alive = time.monotonic() - connected_at
+            log(f"网关连接异常（本轮存活 {alive:.0f} 秒）: "
+                f"{type(e).__name__}: {e}")
             _write_status("error", {"error": type(e).__name__})
         if time.monotonic() - connected_at >= 60:
             rapid = 0
@@ -1546,7 +1587,9 @@ async def _run_gateway(bridge: Bridge, tm: TokenManager):
             if rapid >= 3 and session_id:
                 session_id = None
                 last_seq = None
-        log(f"{delay} 秒后重连")
+                log("连续快速断线，放弃 Resume，下次重新 Identify")
+        attempt += 1
+        log(f"{delay} 秒后重连（第 {attempt} 次）")
         await asyncio.sleep(delay)
 
 
@@ -1577,9 +1620,92 @@ def cmd_daemon(_args) -> int:
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-        return True
     except (OSError, ProcessLookupError):
         return False
+    try:
+        # 僵尸进程 kill(pid,0) 仍成功，但实际已死，不能当活着挡重拉
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        if stat[stat.rindex(")") + 2:].split()[0] == "Z":
+            return False
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+def _cmdline_is_daemon(cmdline: str) -> bool:
+    """pidfile 里的 pid 是否真是本桥 daemon（防 pid 复用误杀无关进程）。
+    daemon 经 run-qq.sh exec 到 qqbot.py，两个形态都认。"""
+    parts = [p for p in cmdline.replace("\0", " ").split() if p]
+    if "daemon" not in parts:
+        return False
+    return any(p.endswith("qqbot.py") or p.endswith("run-qq.sh")
+               for p in parts)
+
+
+def _pid_cmdline(pid: int):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(
+            "utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _pid_age_secs(pid: int):
+    """进程已运行秒数（/proc）；拿不到返回 None（不据此杀进程）。"""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        # comm 可能含空格/括号，字段从最后一个 ')' 之后数
+        fields = stat[stat.rindex(")") + 2:].split()
+        start_ticks = int(fields[19])  # 第 22 字段 starttime
+        btime = None
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        start_epoch = btime + start_ticks / os.sysconf("SC_CLK_TCK")
+        return max(0.0, time.time() - start_epoch)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _heartbeat_age_secs():
+    hb = DATA / "daemon-heartbeat"
+    try:
+        return int(time.time() - hb.stat().st_mtime)
+    except OSError:
+        return -1
+
+
+def _daemon_stale(hb_age, pid_age) -> bool:
+    """进程活着但心跳过期、且进程本身够老（排除刚拉起还没写心跳的
+    窗口）才算假死，可杀掉重拉。pid_age 不明时不杀，宁可等告警。"""
+    return (hb_age is not None and hb_age >= HEARTBEAT_STALE_SECS
+            and pid_age is not None and pid_age >= HEARTBEAT_STALE_SECS)
+
+
+def _terminate_pid(pid: int, grace_secs=5.0) -> bool:
+    """SIGTERM 等 grace 秒，还不死 SIGKILL。返回是否已退出。"""
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        return not _pid_alive(pid)
+    deadline = time.monotonic() + grace_secs
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.2)
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.2)
+    return not _pid_alive(pid)
 
 
 def daemon_pid():
@@ -1588,6 +1714,11 @@ def daemon_pid():
         try:
             pid = int(p.read_text().strip())
             if _pid_alive(pid):
+                cmdline = _pid_cmdline(pid)
+                # cmdline 能读且不是本桥 daemon = pid 已被复用，
+                # 当 pidfile 过期处理，绝不误杀无关进程。
+                if cmdline is not None and not _cmdline_is_daemon(cmdline):
+                    return None
                 return pid
         except (ValueError, OSError):
             pass
@@ -1598,8 +1729,21 @@ def cmd_daemon_start(_args) -> int:
     _ensure_dirs()
     pid = daemon_pid()
     if pid:
-        print(f"ALREADY_RUNNING pid={pid}")
-        return 0
+        hb_age = _heartbeat_age_secs()
+        pid_age = _pid_age_secs(pid)
+        if _daemon_stale(hb_age, pid_age):
+            # 进程活着但心跳过期 = 连接假死/卡死。以前这里直接
+            # ALREADY_RUNNING 把看门狗挡回去，桥能假死到天荒地老；
+            # 现在杀掉重拉（daemon_pid 已验 cmdline，不误杀）。
+            log(f"daemon 心跳过期 {hb_age} 秒（进程已运行 "
+                f"{pid_age:.0f} 秒），杀掉重拉 pid={pid}")
+            if not _terminate_pid(pid):
+                print(f"STALE_KILL_FAILED pid={pid}")
+                return 1
+            print(f"STALE_KILLED pid={pid} heartbeat_age={hb_age}")
+        else:
+            print(f"ALREADY_RUNNING pid={pid}")
+            return 0
     run_sh = BASE / "run-qq.sh"
     logf = open(DATA / "daemon.out", "ab")
     proc = subprocess.Popen(

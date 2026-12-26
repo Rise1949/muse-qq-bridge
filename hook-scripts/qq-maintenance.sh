@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # QQ 桥看门狗：每 30 秒查 daemon 心跳与队列积压。
-# daemon 死了自动拉起；连续拉起失败 3 次才 wake 告警（防抖动误报）；
+# daemon 死了自动拉起；进程活着但心跳过期（假死）由 daemon-start
+# 验 cmdline 后杀掉重拉；连续拉起失败 3 次才 wake 告警（防抖动误报）；
 # pending 超 5 分钟无人认领告警。纯脚本，正常轮次零额度。
 set -euo pipefail
 umask 077
@@ -49,7 +50,7 @@ if [ "$daemon_ok" = "1" ]; then
   fi
   save_state 0 "$last_alert"
 else
-  # 死了就拉起（daemon-start 自带防重复）
+  # 死了就拉起；假死（心跳过期）daemon-start 会杀掉重拉，不再被挡回
   "$BRIDGE/run-qq.sh" daemon-start >/dev/null 2>&1 || true
   fails=$((fails + 1))
   if [ "$fails" -ge 3 ] && [ $((NOW - last_alert)) -ge 3600 ]; then

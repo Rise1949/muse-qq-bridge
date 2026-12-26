@@ -36,6 +36,7 @@
 - 秒回指令：群里 @ 或私聊发 `/ping` 桥直接回 `Pong！`（主人群友都可，不入队不唤醒 Muse、不吃群友额度，群友 60 秒冷却）；主人发 `/status` 秒回连接/心跳/队列/今日识图。控制台可调：开关 `instant_no_at_enabled`（群里不 @ 也能用秒回指令，默认关）、`ping_reply` 自定义 /ping 回复文字（默认 Pong！，≤100 字）。
 - 队列孤儿回收：worker 认领后崩溃，processing 超 10 分钟无人续租即合并回 pending（按 message_id 去重），pending 非空也回收。
 - 全链路自检：`run-qq.sh selftest` 查连接/心跳/token/队列/去重存储；看门狗每 30 分钟自动跑一次，失败才告警（1 小时防重复）。
+- 断线加固：网关握手/Hello/Identify·Resume/心跳发送/收帧全设超时（收帧超过 3 个心跳间隔无帧判定卡死），心跳发送失败主动断开重连，重连日志带次数与存活时长；进程活着但心跳过期 ≥180 秒时，`daemon-start` 验 cmdline 确认是本桥 daemon 后杀掉重拉（防 pid 复用误杀，刚拉起窗口不杀）。云端机器休眠/重启造成的断线治不了，靠 Resume 补投 + 恢复提醒兜底。
 - AppSecret 与解密密钥同机存储：防单文件泄露/误发/进备份，不防整机攻破。泄露时在 QQ 开放平台重置 AppSecret 后重跑 init-secret。
 - config.json 改动热加载生效（daemon 每条消息/心跳查 mtime，不用重启不断线）；控制台保存设置后回主聊天喊 Muse 执行写入。
 

@@ -712,3 +712,69 @@ class TestGuestImageQuota(unittest.TestCase):
         gate = qqbot.Gatekeeper(cfg, clock=FakeClock())
         gate._state_path = Path(TMP) / "data" / "gate-img2.json"
         self.assertEqual(gate.guest_image_quota("G1", 4), 4)
+
+
+class TestDaemonHardening(unittest.TestCase):
+    """心跳过期杀进程重拉 + cmdline 防误杀（网关超时不在单测范围）。"""
+
+    def test_stale判定(self):
+        s = qqbot.HEARTBEAT_STALE_SECS
+        self.assertTrue(qqbot._daemon_stale(s, s))
+        self.assertTrue(qqbot._daemon_stale(s + 600, s + 600))
+        self.assertFalse(qqbot._daemon_stale(s - 1, s + 600))  # 心跳还新鲜
+        self.assertFalse(qqbot._daemon_stale(s + 600, 10))     # 刚拉起窗口
+        self.assertFalse(qqbot._daemon_stale(s + 600, None))   # 年龄不明不杀
+        self.assertFalse(qqbot._daemon_stale(-1, s + 600))     # 无心跳文件
+
+    def test_cmdline识别(self):
+        self.assertTrue(qqbot._cmdline_is_daemon(
+            "/x/venv/bin/python\0/home/u/qq-bridge/code/qqbot.py\0daemon\0"))
+        self.assertTrue(qqbot._cmdline_is_daemon(
+            "bash\0/home/u/qq-bridge/run-qq.sh\0daemon\0"))
+        self.assertFalse(qqbot._cmdline_is_daemon("sleep\030\0"))
+        self.assertFalse(qqbot._cmdline_is_daemon(
+            "python\0qqbot.py\0send\0"))  # 非 daemon 子命令不算
+
+    def _spawn_fake_daemon(self):
+        import subprocess as sp
+        proc = sp.Popen([sys.executable, "-c",
+                         "import time; time.sleep(60)",
+                         "qqbot.py", "daemon"])
+        qqbot._ensure_dirs()
+        (qqbot.DATA / "daemon.pid").write_text(f"{proc.pid}\n")
+        return proc
+
+    def test_心跳新鲜不杀(self):
+        proc = self._spawn_fake_daemon()
+        try:
+            (qqbot.DATA / "daemon-heartbeat").touch()
+            self.assertEqual(qqbot.cmd_daemon_start(None), 0)
+            self.assertTrue(qqbot._pid_alive(proc.pid))
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def test_心跳过期杀掉重拉(self):
+        proc = self._spawn_fake_daemon()
+        hb = qqbot.DATA / "daemon-heartbeat"
+        hb.touch()
+        old = time.time() - qqbot.HEARTBEAT_STALE_SECS - 600
+        os.utime(hb, (old, old))
+        orig_age, orig_popen = qqbot._pid_age_secs, qqbot.subprocess.Popen
+        qqbot._pid_age_secs = lambda pid: qqbot.HEARTBEAT_STALE_SECS + 600
+
+        class FakeProc:
+            pid = 999999
+        qqbot.subprocess.Popen = lambda *a, **k: FakeProc()
+        try:
+            self.assertEqual(qqbot.cmd_daemon_start(None), 0)
+            proc.wait(timeout=5)  # 假死进程已被杀
+            self.assertFalse(qqbot._pid_alive(proc.pid))
+            self.assertEqual(
+                (qqbot.DATA / "daemon.pid").read_text().strip(), "999999")
+        finally:
+            qqbot._pid_age_secs = orig_age
+            qqbot.subprocess.Popen = orig_popen
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
