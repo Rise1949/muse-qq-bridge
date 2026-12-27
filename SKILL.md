@@ -23,7 +23,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 ```
 
 ### 3. 按用户选择创建控制台空间（可选）
-先问用户是否创建控制台空间并说明用途与代价。选要：按 `console/README.md` 的规格，用空间工具创建「QQ桥控制台」空间并放进侧边栏（确认用户日常入口可见），后端照 `console/space-backend.example.js` 实现 actions。四个区：状态（含今日识图次数、最近一次识图结果）/ 密钥录入更换 / 权限设置（群聊开关、恢复提醒开关、图片识图组：允许识图与群友可发图开关默认开、群友冷却与每日上限、秒回指令组：不艾特开关与 /ping 回复文字）/ 最近日志。所有 action 主人限定（isOwner），手动刷新不轮询。选不要：跳过本步，密钥走 Muse 安全录入流程，设置在主聊天改，状态问 Muse 查。
+先问用户是否创建控制台空间并说明用途与代价。选要：按 `console/README.md` 的规格，用空间工具创建「QQ桥控制台」空间并放进侧边栏（确认用户日常入口可见），后端照 `console/space-backend.example.js` 实现 actions。四个区：状态（含今日识图次数、最近一次识图结果）/ 密钥录入更换 / 权限设置（群聊开关、恢复提醒开关、图片识图组：允许识图与群友可发图开关默认开、视频组：允许视频默认开与群友可发视频默认关、群友冷却与每日上限、秒回指令组：不艾特开关与 /ping 回复文字）/ 最近日志。所有 action 主人限定（isOwner），手动刷新不轮询。选不要：跳过本步，密钥走 Muse 安全录入流程，设置在主聊天改，状态问 Muse 查。
 
 **沙箱隔离须知**：空间后端只能看见空间自己的目录，读不到 `~/workspace/qq-bridge/`。所以：
 - 密钥与配置改动：空间内加密暂存 → 你在主聊天取走搬运/执行 → 清暂存。
@@ -61,7 +61,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 ## 日常运维
 
-- **改设置**：群聊开关（`group_enabled`）、恢复提醒（`recovery_notice_enabled`）、识图开关（`image_enabled` 默认开，关=不下载不接力；`guest_image_enabled` 默认开，关=仅主人识图）、群友冷却/上限、秒回指令（`instant_no_at_enabled` 默认关、`ping_reply` 默认 Pong！）。有控制台的在「权限」区改并保存——**保存只是暂存，不会自动生效，用户必须回主聊天告诉 Muse 一声**，你再调 getStagedSettings 取走写进 config.json（桥热加载，不用重启 daemon），清暂存，并 pushStatus 同步 settings 与今日识图次数/最近结果；无控制台的用户在主聊天说，你直接改 config。改完回读 health 并告知用户。
+- **改设置**：群聊开关（`group_enabled`）、恢复提醒（`recovery_notice_enabled`）、识图开关（`image_enabled` 默认开，关=不下载不接力；`guest_image_enabled` 默认开，关=仅主人识图）、视频开关（`video_enabled` 默认开；`guest_video_enabled` 默认关，群友额度每人每天 2、全体 5）、群友冷却/上限、秒回指令（`instant_no_at_enabled` 默认关、`ping_reply` 默认 Pong！）。有控制台的在「权限」区改并保存——**保存只是暂存，不会自动生效，用户必须回主聊天告诉 Muse 一声**，你再调 getStagedSettings 取走写进 config.json（桥热加载，不用重启 daemon），清暂存，并 pushStatus 同步 settings 与今日识图次数/最近结果；无控制台的用户在主聊天说，你直接改 config。改完回读 health 并告知用户。
 - **换密钥**：开放平台重置 AppSecret 后，在控制台重新录入，走第 4 步搬运流程，重启 daemon。
 - **掉线**：桥有自动重连（1 秒起退避）和 30 秒看门狗。用户说 QQ 没回复时先查 `./run-qq.sh health` 和 `data/bridge.log` 尾部；掉线期间的消息 QQ 不一定补投，让用户重发。
 - **自动生效（可选，默认不添加）**：控制台保存设置默认只是暂存，用户回主聊天告诉 Muse 才执行。安装时问用户是否添加自动生效：添加后控制台多一组开关「保存设置后自动检查并生效」+ 检查间隔下拉（1/3/5/15/30/60 分钟，字段 autoApplyEnabled/autoApplyIntervalMins 贯通 saveSettings/getStagedSettings/getStatus/pushStatus），Muse 建一个每 1 分钟的定时检查：读开关，关着或无暂存就结束；开着且有暂存、距上次生效满间隔，就写入 config.json（桥热加载不用重启）、清暂存、pushStatus 同步，成功不打扰、失败才报告。**代价先讲清：定时检查每分钟唤醒 Muse，吃额度，开关关着也照样醒**（空间没法主动通知 Muse）；不添加则零额外额度，保存后回主聊天喊 Muse 执行。用户中途想加/想删，照此增删开关组与定时检查，并同步说明书。
@@ -80,7 +80,7 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 ## 已知限制
 
-- 图片识图：私聊发图、群里 @ 带图、引用图片消息 @ 机器人，桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。文件/语音未做。部署/实测时可让用户私聊发一张图验证识图。
+- 图片识图：私聊发图、群里 @ 带图、引用图片消息 @ 机器人，桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。文件/语音未做。视频理解：私聊直接发视频、群聊视频+@或引用视频+@，桥下载 data/videos/（50MB 上限）ffmpeg 抽最多 6 帧+音轨 mp3，worker 看帧听音回复；下载失败带 video_urls 走主聊天接力。往 QQ 发视频用 send-video（file_type=2）。部署/实测时可让用户私聊发一张图验证识图、发一个短视频验证视频理解。
 - 被动回复窗口 60 分钟，单聊每条最多回 4 次、群聊 5 次（群主管理员 50 次），长文本 1500 字分段、每段占一次。
 - 群消息权限（开放平台「群聊消息」设置）：默认「@ 机器人的最近 10 条」时桥只收到 @ 消息；用户改成「获取群内全部消息」后，非 @ 消息只存最近 50 条上下文（data/group-context.json，0600），不回复不唤醒不吃额度，有人 @ 时附带最近 10 条（全部消息档下 @ 也走 GROUP_MESSAGE_CREATE，桥靠机器人自身 id 识别 @ 并正常入队，id 启动时自动获取并存 data/bot-id.json）。部署时向用户说明两档区别和隐私代价，由用户选。
 - 恢复提醒：桥断线恢复且 Resume 没成功时主动私聊主人（config recovery_notice_enabled，默认开，控制台可关）。

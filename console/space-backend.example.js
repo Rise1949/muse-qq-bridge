@@ -93,6 +93,7 @@ const actions = {
   // 页面保存权限设置：暂存待 Muse 取走写 config 并重启桥
   async saveSettings(ctx, { groupEnabled, recoveryNoticeEnabled,
                             imageEnabled, guestImageEnabled,
+                            videoEnabled, guestVideoEnabled,
                             guestCooldownSecs, guestDailyLimit,
                             guestDailyTotalLimit,
                             instantNoAtEnabled, pingReply,
@@ -112,6 +113,8 @@ const actions = {
       recovery_notice_enabled: recoveryNoticeEnabled !== false,
       image_enabled: imageEnabled !== false,
       guest_image_enabled: guestImageEnabled !== false,
+      video_enabled: videoEnabled !== false,
+      guest_video_enabled: !!guestVideoEnabled,
       guest_cooldown_secs: num(guestCooldownSecs, 0, 3600, "冷却秒数"),
       guest_daily_limit: num(guestDailyLimit, 1, 10000, "每人每日上限"),
       guest_daily_total_limit:

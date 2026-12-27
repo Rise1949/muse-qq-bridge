@@ -778,3 +778,130 @@ class TestDaemonHardening(unittest.TestCase):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+
+class TestVideos(unittest.TestCase):
+    MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 100
+
+    def setUp(self):
+        self.clock = FakeClock()
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-{self.id()}.json")
+
+    def make_bridge(self, **over):
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
+                       owner_group_openids=["OWNER_GROUP"], **over)
+        return qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            video_fetcher=lambda u: self.MP4,
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-{self.id()}.json",
+                clock=self.clock))
+
+    def test_extract_video_and_quoted(self):
+        atts = qqbot.extract_video_attachments({
+            "attachments": [{"url": "https://x/a.mp4",
+                             "content_type": "video/mp4"},
+                            {"url": "https://x/b.png",
+                             "content_type": "image/png"}],
+            "msg_elements": [{"message_type": 103, "attachments": [
+                {"url": "https://x/c.mov", "filename": "c.mov"}]}]})
+        self.assertEqual([a["url"] for a in atts],
+                         ["https://x/a.mp4", "https://x/c.mov"])
+
+    def test_owner_video_queued_with_frames(self):
+        orig = qqbot.extract_video_frames
+        qqbot.extract_video_frames = lambda p: {
+            "frames": [p + ".f1.jpg"], "audio": p + ".mp3", "duration": 12}
+        try:
+            b = self.make_bridge()
+            entry = b.handle_event("C2C_MESSAGE_CREATE", {
+                "id": "v1", "content": "看看这个",
+                "author": {"user_openid": "OWNER_C2C"},
+                "attachments": [{"url": "https://x/a.mp4",
+                                 "content_type": "video/mp4"}]})
+        finally:
+            qqbot.extract_video_frames = orig
+        self.assertEqual(len(entry["videos"]), 1)
+        self.assertEqual(entry["videos"][0]["duration"], 12)
+        self.assertTrue(entry["videos"][0]["frames"])
+        path = Path(entry["videos"][0]["path"])
+        self.assertTrue(path.is_file())
+        self.assertEqual(oct(path.stat().st_mode)[-3:], "600")
+        self.assertEqual(oct(path.parent.stat().st_mode)[-3:], "700")
+
+    def test_guest_video_default_off(self):
+        calls = []
+        b = self.make_bridge()
+        b._video_fetcher = lambda u: calls.append(u) or self.MP4
+        entry = b.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": "v2", "content": "看视频", "group_openid": "GRP",
+            "author": {"member_openid": "GUEST_V"},
+            "attachments": [{"url": "https://x/a.mp4",
+                             "content_type": "video/mp4"}]})
+        self.assertEqual(calls, [])
+        self.assertEqual(entry["videos"], [])
+        self.assertIn("视频理解未开启", entry["content"])
+
+    def test_guest_video_quota(self):
+        gate = qqbot.Gatekeeper(make_cfg(), clock=self.clock)
+        gate._state_path = Path(TMP) / "data" / "gate-vid.json"
+        self.assertEqual(gate.guest_video_quota("G1", 2), 2)
+        self.assertEqual(gate.guest_video_quota("G1", 1), 0)
+        self.assertEqual(gate.guest_video_quota("G2", 2), 2)
+        self.assertEqual(gate.guest_video_quota("G3", 2), 1)  # 全体 5
+        self.assertEqual(gate.guest_video_quota("G4", 1), 0)
+
+    def test_video_download_fail_relay_url(self):
+        def boom(url):
+            raise qqbot.ImageFetchError("proxy:timeout")
+        b = self.make_bridge()
+        b._video_fetcher = boom
+        entry = b.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "v3", "content": "",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{"url": "https://x/a.mp4",
+                             "content_type": "video/mp4"}]})
+        self.assertEqual(entry["video_urls"], ["https://x/a.mp4"])
+        self.assertIn("主聊天接力", entry["content"])
+
+    def test_extract_frames_real_ffmpeg(self):
+        import shutil
+        import subprocess as sp
+        if not shutil.which("ffmpeg"):
+            self.skipTest("no ffmpeg")
+        src = Path(TMP) / "data" / "sample.mp4"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        sp.run(["ffmpeg", "-y", "-f", "lavfi",
+                "-i", "testsrc=duration=4:size=128x96:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-shortest", str(src)], capture_output=True, timeout=60)
+        info = qqbot.extract_video_frames(str(src))
+        self.assertGreaterEqual(len(info["frames"]), 2)
+        self.assertLessEqual(len(info["frames"]), 6)
+        self.assertTrue(info["audio"].endswith(".mp3"))
+        self.assertTrue(Path(info["audio"]).is_file())
+
+    def test_send_video_official_api(self):
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_VID"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+        sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+        r = sender.send_video("c2c", "USER1", "m9",
+                              video_url="https://example.com/a.mp4",
+                              key="vid1")
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls[0][1]["file_type"], 2)
+        self.assertEqual(calls[1][1]["msg_type"], 7)
+        r2 = sender.send_video("c2c", "USER1", "m9",
+                               video_url="https://example.com/a.mp4",
+                               key="vid1")
+        self.assertEqual(r2["error"], "SEND_ALREADY_SENT")

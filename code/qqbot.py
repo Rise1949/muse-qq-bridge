@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QQ 官方机器人桥（文字 + 图片识图）。
+"""QQ 官方机器人桥（文字 + 图片识图 + 视频理解）。
 
 架构照微信桥：本程序常驻连 QQ 官方 WebSocket 网关收群 @ / 私聊消息，
 过滤权限后写 pending 队列；hook 每 5 秒查队列唤醒 Muse；回复经
@@ -22,6 +22,7 @@
   send          被动回复：--session c2c|group --to OPENID --msg-id ID
                 --key 幂等键，正文走 stdin
   send-image    被动回复图片：--session/--to/--msg-id/--key + --url 或 --file
+  send-video    被动回复视频：--session/--to/--msg-id/--key + --url 或 --file
   health        打印健康状态 JSON（不含任何密钥）
   selftest      全链路自检（连接/心跳/token/队列/去重存储）
 """
@@ -56,6 +57,12 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 单图上限 10MB
 MAX_IMAGES_PER_MSG = 4  # 单条消息最多下载图片数
 IMAGE_KEEP_DAYS = 7  # 旧图片保留天数
 IMAGE_KEEP_MAX = 200  # 图片最多保留张数
+VIDEO_DIR = DATA / "videos"  # 视频附件落盘处（0700，文件 0600）
+MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 单视频上限 50MB
+MAX_VIDEOS_PER_MSG = 2  # 单条消息最多下载视频数
+VIDEO_KEEP_DAYS = 7
+VIDEO_KEEP_MAX = 50  # 视频文件（含帧/音频）最多保留数
+VIDEO_MAX_FRAMES = 6  # 抽帧上限
 # 网关加固：握手/Hello/发送/收帧全设超时，任一环节卡死都断开重连，
 # 不让进程活着但连接假死（看门狗只能靠心跳过期杀进程兜底）。
 WS_OPEN_TIMEOUT = 20      # WebSocket 握手超时（秒）
@@ -82,6 +89,10 @@ DEFAULT_CONFIG = {
     "guest_blocklist": [],         # 群友黑名单：这些 member_openid 一律忽略
     "guest_image_daily_limit": 5,        # 群友每人每日识图上限（张，0=不限）
     "guest_image_daily_total_limit": 20,  # 群友全体每日识图上限（张，0=不限）
+    "video_enabled": True,          # 视频理解总开关；False=不下载不接力
+    "guest_video_enabled": False,   # 群友可发视频开关；默认关（费额度）
+    "guest_video_daily_limit": 2,        # 群友每人每日视频上限（个，0=不限）
+    "guest_video_daily_total_limit": 5,  # 群友全体每日视频上限（个，0=不限）
 }
 
 
@@ -458,29 +469,40 @@ class Gatekeeper:
         return True, ""
 
     def guest_image_quota(self, sender_openid: str, want: int) -> int:
-        """群友识图单独额度：返回本次允许识图的张数（0..want），
-        并把允许的张数记账。0 配置=不限。"""
+        return self._guest_media_quota(sender_openid, want, "img",
+                                       "guest_image_daily_limit",
+                                       "guest_image_daily_total_limit", 5, 20)
+
+    def guest_video_quota(self, sender_openid: str, want: int) -> int:
+        """群友视频单独额度（每人每天 2、全体 5，0=不限）。"""
+        return self._guest_media_quota(sender_openid, want, "vid",
+                                       "guest_video_daily_limit",
+                                       "guest_video_daily_total_limit", 2, 5)
+
+    def _guest_media_quota(self, sender_openid, want, prefix,
+                           per_key, total_key, per_default, total_default):
+        """群友媒体单独额度：返回本次允许数（0..want）并记账。"""
         now = self._clock()
         day = time.strftime("%Y-%m-%d", time.localtime(now))
         st = self._load_state()
         if st.get("day") != day:
             st = {"day": day, "per_user": {}, "total": 0,
                   "last_at": st.get("last_at", {}),
-                  "img_per_user": {}, "img_total": 0}
-        st.setdefault("img_per_user", {})
-        st.setdefault("img_total", 0)
+                  f"{prefix}_per_user": {}, f"{prefix}_total": 0}
+        st.setdefault(f"{prefix}_per_user", {})
+        st.setdefault(f"{prefix}_total", 0)
         allow = want
-        per = int(self.cfg.get("guest_image_daily_limit", 5) or 0)
+        per = int(self.cfg.get(per_key, per_default) or 0)
         if per > 0:
             allow = min(allow, max(
-                0, per - st["img_per_user"].get(sender_openid, 0)))
-        total = int(self.cfg.get("guest_image_daily_total_limit", 20) or 0)
+                0, per - st[f"{prefix}_per_user"].get(sender_openid, 0)))
+        total = int(self.cfg.get(total_key, total_default) or 0)
         if total > 0:
-            allow = min(allow, max(0, total - st["img_total"]))
+            allow = min(allow, max(0, total - st[f"{prefix}_total"]))
         if allow > 0:
-            st["img_per_user"][sender_openid] = \
-                st["img_per_user"].get(sender_openid, 0) + allow
-            st["img_total"] += allow
+            st[f"{prefix}_per_user"][sender_openid] = \
+                st[f"{prefix}_per_user"].get(sender_openid, 0) + allow
+            st[f"{prefix}_total"] += allow
             self._save_state(st)
         return allow
 
@@ -942,9 +964,164 @@ def cleanup_images(image_dir=None, clock=time.time,
     return removed
 
 
+
+# ---------------------------------------------------------------- 视频附件
+def extract_video_attachments(data: dict) -> list:
+    """提取视频附件 [{url, content_type}]：消息本体 + 引用消息，递归扫描。"""
+    found, seen = [], set()
+
+    def add(url, ctype=""):
+        if not isinstance(url, str) or not url or url in seen:
+            return
+        seen.add(url)
+        found.append({"url": url, "content_type": ctype})
+
+    def scan(atts):
+        if not isinstance(atts, list):
+            return
+        for a in atts:
+            if not isinstance(a, dict):
+                continue
+            url = (a.get("url") or a.get("download_url")
+                   or a.get("file_url") or a.get("media_url") or "")
+            ctype = str(a.get("content_type") or a.get("mime_type")
+                        or "").lower()
+            filename = str(a.get("filename") or "").lower()
+            if (ctype.startswith("video/") or ctype in ("video",)
+                    or filename.endswith((".mp4", ".mov", ".webm",
+                                          ".mkv", ".avi", ".m4v"))):
+                add(url, ctype)
+
+    def walk(obj, depth=0):
+        if depth > 6 or not isinstance(obj, dict):
+            return
+        scan(obj.get("attachments"))
+        for key in ("msg_elements", "elements"):
+            child = obj.get(key)
+            if isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+        for key in ("parallel_message", "message_reference", "reference",
+                    "quote", "quoted_message"):
+            child = obj.get(key)
+            if isinstance(child, dict):
+                walk(child, depth + 1)
+            elif isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+
+    walk(data)
+    return found
+
+
+def sniff_video_ext(blob: bytes) -> str:
+    if blob[4:8] == b"ftyp":
+        return ".mp4"
+    if blob[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    if blob[:4] == b"RIFF" and blob[8:12] == b"AVI ":
+        return ".avi"
+    return ""
+
+
+def download_video_detailed(url: str, fetcher=None, clock=time.time,
+                            video_dir=None):
+    """下载视频到 data/videos/（0700/0600），返回 (路径或 None, 原因)。
+    上限 50MB，按文件头判 mp4/webm/avi。"""
+    if not url.startswith(("https://", "http://")):
+        return None, "bad_scheme"
+    fetch = fetcher or (lambda u: _fetch_image_bytes(u, MAX_VIDEO_BYTES))
+    try:
+        blob = fetch(url)
+    except ValueError:
+        return None, "too_large"
+    except ImageFetchError as e:
+        return None, e.reason
+    except Exception as e:
+        return None, _classify_fetch_error(e)
+    if not blob:
+        return None, "empty"
+    if len(blob) > MAX_VIDEO_BYTES:
+        return None, "too_large"
+    ext = sniff_video_ext(blob)
+    if not ext:
+        return None, "bad_format"
+    d = Path(video_dir) if video_dir else VIDEO_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    name = f"{int(clock())}-{os.urandom(6).hex()}{ext}"
+    path = d / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, blob)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.utime(path, (clock(), clock()))
+    except OSError:
+        pass
+    cleanup_images(image_dir=d, clock=clock,
+                   keep_days=VIDEO_KEEP_DAYS, keep_max=VIDEO_KEEP_MAX)
+    return str(path), ""
+
+
+def extract_video_frames(video_path: str, max_frames=VIDEO_MAX_FRAMES,
+                         runner=None) -> dict:
+    """ffmpeg 均匀抽最多 max_frames 帧 jpg + 音轨 mp3（无音轨则空）。
+    返回 {frames:[路径], audio:路径或"", duration:秒}。失败返回空帧。"""
+    import shutil
+    result = {"frames": [], "audio": "", "duration": 0}
+    if not shutil.which("ffmpeg"):
+        return result
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, capture_output=True, text=True, timeout=120))
+    duration = 0.0
+    try:
+        probe = run(["ffprobe", "-v", "error", "-show_entries",
+                     "format=duration", "-of", "csv=p=0", video_path])
+        duration = float((probe.stdout or "0").strip() or 0)
+    except Exception:
+        duration = 0.0
+    result["duration"] = int(duration)
+    base = Path(video_path)
+    stem = base.with_suffix("")
+    n = max_frames if duration > 3 else 1
+    for i in range(n):
+        ts = duration * (i + 0.5) / n if duration > 0 else 0
+        frame = Path(f"{stem}-f{i + 1}.jpg")
+        try:
+            run(["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", video_path,
+                 "-frames:v", "1", "-q:v", "3", str(frame)])
+        except Exception:
+            continue
+        if frame.is_file() and frame.stat().st_size > 0:
+            try:
+                os.chmod(frame, 0o600)
+            except OSError:
+                pass
+            result["frames"].append(str(frame))
+    audio = Path(f"{stem}.mp3")
+    try:
+        run(["ffmpeg", "-y", "-i", video_path, "-vn", "-codec:a",
+             "libmp3lame", "-q:a", "4", str(audio)])
+    except Exception:
+        pass
+    if audio.is_file() and audio.stat().st_size > 0:
+        try:
+            os.chmod(audio, 0o600)
+        except OSError:
+            pass
+        result["audio"] = str(audio)
+    return result
+
+
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
-                 image_fetcher=None, bot_openid=None,
+                 image_fetcher=None, video_fetcher=None, bot_openid=None,
                  instant_sender=None, seen_store=None,
                  watch_config=False):
         self.cfg = cfg if cfg is not None else load_config()
@@ -952,6 +1129,7 @@ class Bridge:
         self.gate = Gatekeeper(self.cfg, clock=clock)
         self._clock = clock
         self._image_fetcher = image_fetcher
+        self._video_fetcher = video_fetcher
         self._seen = seen_store or SeenStore(clock=clock)
         self.instant_sender = instant_sender  # /ping /status 秒回发送器
         self._instant_last = {}  # 群友秒回冷却 sender -> ts（60 秒）
@@ -1160,6 +1338,49 @@ class Bridge:
             note = (f"[有 {img_failed} 张图片本地下载失败，"
                     "链接在 image_urls 里，用浏览器打开看图]")
             content = f"{content}\n{note}" if content else note
+        # 视频附件：同图片权限链；群友默认关，单独额度。
+        videos, video_urls = [], []
+        vatts = extract_video_attachments(data)
+        if vatts:
+            log(f"VID_FOUND count={len(vatts)}")
+        video_allowed = bool(self.cfg.get("video_enabled", True)) and (
+            role != "guest" or bool(self.cfg.get("guest_video_enabled", False)))
+        if vatts and not video_allowed:
+            note = (f"[有 {len(vatts[:MAX_VIDEOS_PER_MSG])} 个视频，"
+                    "但视频理解未开启（或群友未开放），未下载未接力；"
+                    "请文字回复提示视频未开启]")
+            content = f"{content}\n{note}" if content else note
+            vatts = []
+        vid_quota_cut = 0
+        if vatts and role == "guest" and video_allowed:
+            want = min(len(vatts), MAX_VIDEOS_PER_MSG)
+            allowed_n = self.gate.guest_video_quota(sender, want)
+            vid_quota_cut = want - allowed_n
+            if vid_quota_cut:
+                log(f"VID_QUOTA guest 视频额度不足，砍 {vid_quota_cut} 个")
+            vatts = vatts[:allowed_n]
+        for att in vatts[:MAX_VIDEOS_PER_MSG]:
+            p, why = download_video_detailed(
+                att["url"], fetcher=self._video_fetcher, clock=self._clock)
+            if p:
+                info = extract_video_frames(p)
+                videos.append({"path": p, "frames": info["frames"],
+                               "audio": info["audio"],
+                               "duration": info["duration"]})
+            else:
+                video_urls.append(att["url"])
+                log(f"VID_FAIL reason={why}")
+        if vid_quota_cut:
+            note = (f"[群友今日视频额度不足，有 {vid_quota_cut} 个视频未看；"
+                    "请文字回复告知：今天的视频额度用完了，明天再发吧；"
+                    "消息里的文字部分照常回答]")
+            content = f"{content}\n{note}" if content else note
+        if videos and not content:
+            content = "[视频]"
+        if video_urls:
+            note = (f"[有 {len(video_urls)} 个视频本地下载失败，"
+                    "链接在 video_urls 里，走主聊天接力看视频]")
+            content = f"{content}\n{note}" if content else note
         if session_type == "group":
             ctx = recent_group_context(group_openid)
             if ctx:
@@ -1176,10 +1397,12 @@ class Bridge:
             "restricted": role == "guest",
             "images": images,  # 本地绝对路径列表，worker 用 muse.read 看图
             "image_urls": image_urls,  # 下载失败兜底链接（带签名，勿外发）
+            "videos": videos,  # [{path,frames,audio,duration}] worker 看帧听音
+            "video_urls": video_urls,  # 下载失败兜底（带签名，勿外发）
         }
         n = self.queue.append(entry)
         log(f"QUEUED {session_type} role={role} pending={n} "
-            f"images={len(images)}")
+            f"images={len(images)} videos={len(videos)}")
         if record_context_after:
             record_group_context(group_openid, sender,
                                  (data.get("content") or "").strip())
@@ -1325,8 +1548,21 @@ class Sender:
     def send_image(self, session_type: str, to_openid: str, msg_id: str,
                    image_url: str = "", image_path: str = "",
                    key: str = "") -> dict:
-        """官方机器人发图（不用 OneBot）：先上传媒体拿 file_info，
-        再以 msg_type=7 被动回复。image_url 或本地 image_path 二选一。"""
+        return self._send_media(session_type, to_openid, msg_id, 1,
+                                image_url, image_path, key, "图片",
+                                MAX_IMAGE_BYTES)
+
+    def send_video(self, session_type: str, to_openid: str, msg_id: str,
+                   video_url: str = "", video_path: str = "",
+                   key: str = "") -> dict:
+        """官方机器人发视频：file_type=2，msg_type=7 被动回复。"""
+        return self._send_media(session_type, to_openid, msg_id, 2,
+                                video_url, video_path, key, "视频",
+                                MAX_VIDEO_BYTES)
+
+    def _send_media(self, session_type, to_openid, msg_id, file_type,
+                    media_url, media_path, key, label, max_bytes) -> dict:
+        """官方媒体接口（不用 OneBot）：上传拿 file_info 再被动回复。"""
         _ensure_dirs()
         if key:
             ledger = self._load_json(self._ledger_path, {})
@@ -1340,16 +1576,17 @@ class Sender:
         else:
             return {"ok": False, "parts": 0,
                     "error": f"未知 session_type: {session_type}"}
-        upload = {"file_type": 1, "srv_send_msg": False}
-        if image_url:
-            upload["url"] = image_url
-        elif image_path:
-            data = Path(image_path).read_bytes()
-            if len(data) > MAX_IMAGE_BYTES:
-                return {"ok": False, "parts": 0, "error": "图片超过 10MB"}
+        upload = {"file_type": file_type, "srv_send_msg": False}
+        if media_url:
+            upload["url"] = media_url
+        elif media_path:
+            data = Path(media_path).read_bytes()
+            if len(data) > max_bytes:
+                return {"ok": False, "parts": 0,
+                        "error": f"{label}超过 {max_bytes // 1048576}MB"}
             upload["file_data"] = base64.b64encode(data).decode()
         else:
-            return {"ok": False, "parts": 0, "error": "未给图片"}
+            return {"ok": False, "parts": 0, "error": f"未给{label}"}
         headers = {"Authorization": f"QQBot {self.tm.token()}"}
         try:
             status, body = self._http_post(
@@ -1368,9 +1605,9 @@ class Sender:
                 f"{base}/messages", headers, payload)
             if status >= 400:
                 return {"ok": False, "parts": 0,
-                        "error": f"发图 HTTP {status}: {body[:200]}"}
+                        "error": f"发{label} HTTP {status}: {body[:200]}"}
         except Exception as e:
-            return {"ok": False, "parts": 0, "error": f"发图异常: {e}"}
+            return {"ok": False, "parts": 0, "error": f"发{label}异常: {e}"}
         if key:
             ledger = self._load_json(self._ledger_path, {})
             ledger[key] = int(time.time())
@@ -1407,6 +1644,22 @@ def cmd_send(args) -> int:
               file=sys.stderr)
         return 1
     print(f"SEND_OK parts={result['parts']}")
+    return 0
+
+
+def cmd_send_video(args) -> int:
+    app_id, app_secret = decrypt_secret()
+    sender = Sender(TokenManager(app_id, app_secret))
+    result = sender.send_video(args.session, args.to, args.msg_id,
+                               video_url=args.url, video_path=args.file,
+                               key=args.key)
+    if result["error"] == "SEND_ALREADY_SENT":
+        print("SEND_ALREADY_SENT")
+        return 0
+    if not result["ok"]:
+        print(f"SEND_FAILED {result['error']}", file=sys.stderr)
+        return 1
+    print("SEND_OK parts=1")
     return 0
 
 
@@ -1611,6 +1864,7 @@ def cmd_daemon(_args) -> int:
             "unknown-senders.log，群友 @ 按受限会话处理")
     bridge = Bridge(cfg, watch_config=True)
     cleanup_images()
+    cleanup_images(image_dir=VIDEO_DIR, keep_days=VIDEO_KEEP_DAYS, keep_max=VIDEO_KEEP_MAX)
     tm = TokenManager(app_id, app_secret)
     tm.token()  # 启动先验证凭证可用，失败直接报错退出
     bridge.instant_sender = Sender(tm).send  # /ping /status 秒回
@@ -1837,6 +2091,10 @@ def cmd_health(_args) -> int:
         "image_stats_today": image_stats_today(),
         "images_stored": (len([p for p in IMAGE_DIR.iterdir() if p.is_file()])
                           if IMAGE_DIR.is_dir() else 0),
+        "video_enabled": bool(cfg.get("video_enabled", True)),
+        "guest_video_enabled": bool(cfg.get("guest_video_enabled", False)),
+        "videos_stored": (len([p for p in VIDEO_DIR.iterdir() if p.is_file()])
+                          if VIDEO_DIR.is_dir() else 0),
     }, ensure_ascii=False))
     return 0
 
@@ -1862,6 +2120,13 @@ def main() -> int:
     si.add_argument("--key", default="")
     si.add_argument("--url", default="", help="图片直链")
     si.add_argument("--file", default="", help="本地图片路径")
+    sv = sub.add_parser("send-video")
+    sv.add_argument("--session", choices=["c2c", "group"], required=True)
+    sv.add_argument("--to", required=True)
+    sv.add_argument("--msg-id", required=True)
+    sv.add_argument("--key", default="")
+    sv.add_argument("--url", default="", help="视频直链")
+    sv.add_argument("--file", default="", help="本地视频路径")
     args = ap.parse_args()
     return {
         "init-secret": cmd_init_secret,
@@ -1872,6 +2137,7 @@ def main() -> int:
         "selftest": cmd_selftest,
         "send": cmd_send,
         "send-image": cmd_send_image,
+        "send-video": cmd_send_video,
     }[args.cmd](args)
 
 
