@@ -60,7 +60,8 @@ MAX_IMAGES_PER_MSG = 4  # 单条消息最多下载图片数
 IMAGE_KEEP_DAYS = 7  # 旧图片保留天数
 IMAGE_KEEP_MAX = 200  # 图片最多保留张数
 VIDEO_DIR = DATA / "videos"  # 视频附件落盘处（0700，文件 0600）
-MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 单视频上限 50MB
+MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 接收下载单视频上限 50MB
+SEND_VIDEO_MAX_BYTES = 10 * 1024 * 1024  # 发送上限：官方接口实测约 10MB，超限报 40093011
 MAX_VIDEOS_PER_MSG = 2  # 单条消息最多下载视频数
 VIDEO_KEEP_DAYS = 7
 VIDEO_KEEP_MAX = 50  # 视频文件（含帧/音频）最多保留数
@@ -1200,6 +1201,43 @@ def extract_video_frames(video_path: str, max_frames=VIDEO_MAX_FRAMES,
     return result
 
 
+def compress_video_for_send(video_path: str, max_bytes=SEND_VIDEO_MAX_BYTES,
+                            runner=None):
+    """发送前压缩：ffmpeg 缩到 720 宽（仍超限再 480 宽）压到 max_bytes 内。
+    返回 (临时文件路径, "")；失败返回 ("", 明确报错)，调用方负责删临时文件。"""
+    import shutil
+    import tempfile
+    if not shutil.which("ffmpeg"):
+        return "", "视频超过发送上限约 10MB（官方接口限制），且本机无 ffmpeg 无法自动压缩，请先手动压到 10MB 内再发"
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, capture_output=True, text=True, timeout=600))
+    last_err = ""
+    for width, crf in ((720, 28), (480, 32)):
+        fd, tmp = tempfile.mkstemp(prefix="qq-send-video-", suffix=".mp4")
+        os.close(fd)
+        cmd = ["ffmpeg", "-y", "-i", video_path,
+               "-vf", f"scale='min({width},iw)':-2",
+               "-c:v", "libx264", "-crf", str(crf), "-preset", "medium",
+               "-c:a", "aac", "-b:a", "96k",
+               "-movflags", "+faststart", tmp]
+        try:
+            r = run(cmd)
+        except Exception as e:
+            Path(tmp).unlink(missing_ok=True)
+            return "", f"视频自动压缩失败（ffmpeg 异常: {e}），请手动压到 10MB 内再发"
+        size = Path(tmp).stat().st_size if Path(tmp).is_file() else 0
+        if getattr(r, "returncode", 1) == 0 and 0 < size <= max_bytes:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            return tmp, ""
+        last_err = (getattr(r, "stderr", "") or "").strip().splitlines()
+        last_err = last_err[-1][:160] if last_err else f"压缩后仍 {size // 1048576}MB"
+        Path(tmp).unlink(missing_ok=True)
+    return "", f"视频自动压缩失败（{last_err}），请手动压到 10MB 内再发"
+
+
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
                  image_fetcher=None, video_fetcher=None, bot_openid=None,
@@ -1636,10 +1674,27 @@ class Sender:
     def send_video(self, session_type: str, to_openid: str, msg_id: str,
                    video_url: str = "", video_path: str = "",
                    key: str = "") -> dict:
-        """官方机器人发视频：file_type=2，msg_type=7 被动回复。"""
-        return self._send_media(session_type, to_openid, msg_id, 2,
-                                video_url, video_path, key, "视频",
-                                MAX_VIDEO_BYTES)
+        """官方机器人发视频：file_type=2，msg_type=7 被动回复。
+        官方接口发送上限实测约 10MB（超限 40093011）；本地文件超限
+        自动 ffmpeg 压缩（720 宽，仍超再 480 宽）后发，失败明确报错。
+        --url 直链无法本地压缩，须直链本身在约 10MB 内。"""
+        if video_path and not Path(video_path).is_file():
+            return {"ok": False, "parts": 0,
+                    "error": f"视频文件不存在: {video_path}"}
+        tmp = ""
+        try:
+            if video_path and Path(video_path).is_file() and \
+                    Path(video_path).stat().st_size > SEND_VIDEO_MAX_BYTES:
+                tmp, err = compress_video_for_send(video_path)
+                if err:
+                    return {"ok": False, "parts": 0, "error": err}
+                video_path = tmp
+            return self._send_media(session_type, to_openid, msg_id, 2,
+                                    video_url, video_path, key, "视频",
+                                    SEND_VIDEO_MAX_BYTES)
+        finally:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)
 
     def _send_media(self, session_type, to_openid, msg_id, file_type,
                     media_url, media_path, key, label, max_bytes) -> dict:

@@ -693,6 +693,83 @@ class TestPriorityAllowBlockSendImage(unittest.TestCase):
         self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
         self.assertEqual(len(calls), 2)
 
+    def test_send_video_oversize_auto_compress(self):
+        # 本地文件超 10MB：自动压缩后发压缩版，临时文件用完删除
+        big = Path(TMP) / "data" / "big.mp4"
+        big.parent.mkdir(parents=True, exist_ok=True)
+        with open(big, "wb") as f:
+            f.seek(qqbot.SEND_VIDEO_MAX_BYTES)  # 稀疏文件，刚超上限
+            f.write(b"x")
+        small = Path(TMP) / "data" / "small.mp4"
+        small.write_bytes(b"\x00" * 1024)
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_VID"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+        orig = qqbot.compress_video_for_send
+        qqbot.compress_video_for_send = lambda path: (str(small), "")
+        try:
+            sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+            r = sender.send_video("c2c", "USER1", "m10",
+                                  video_path=str(big), key="vid2")
+        finally:
+            qqbot.compress_video_for_send = orig
+        self.assertTrue(r["ok"], r)
+        import base64 as b64
+        self.assertEqual(len(b64.b64decode(calls[0][1]["file_data"])), 1024)
+        self.assertFalse(small.exists())  # 临时压缩文件已清理
+
+    def test_send_video_compress_failure_clear_error(self):
+        big = Path(TMP) / "data" / "big2.mp4"
+        big.parent.mkdir(parents=True, exist_ok=True)
+        with open(big, "wb") as f:
+            f.seek(qqbot.SEND_VIDEO_MAX_BYTES)
+            f.write(b"x")
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+        orig = qqbot.compress_video_for_send
+        qqbot.compress_video_for_send = lambda path: (
+            "", "视频自动压缩失败（test），请手动压到 10MB 内再发")
+        try:
+            sender = qqbot.Sender(
+                FakeTM(), http_post=lambda *a: (200, "{}"))
+            r = sender.send_video("c2c", "USER1", "m11",
+                                  video_path=str(big), key="vid3")
+        finally:
+            qqbot.compress_video_for_send = orig
+        self.assertFalse(r["ok"])
+        self.assertIn("自动压缩失败", r["error"])
+        self.assertIn("10MB", r["error"])
+
+    def test_compress_video_for_send_720(self):
+        seen = []
+
+        class R:
+            returncode = 0
+            stderr = ""
+
+        def fake_run(cmd):
+            seen.append(cmd)
+            Path(cmd[-1]).write_bytes(b"\x00" * 2048)
+            return R()
+        src = Path(TMP) / "data" / "src.mp4"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(b"x")
+        tmp, err = qqbot.compress_video_for_send(str(src), runner=fake_run)
+        self.assertEqual(err, "")
+        self.assertTrue(Path(tmp).is_file())
+        self.assertIn("scale='min(720,iw)':-2", seen[0])
+        Path(tmp).unlink()
+
 
 class TestGuestImageQuota(unittest.TestCase):
     def test_quota_per_user_and_total(self):

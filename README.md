@@ -58,7 +58,7 @@ V1.4 含：视频接收理解+发送、自动生效开关（默认关）+自定�
 - 主人插话优先：主人消息入队时排到群友消息前面。
 - 往 QQ 发图片：`run-qq.sh send-image --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口，不用 OneBot；占一次被动回复次数。
 - 视频理解发法：私聊直接发视频；群聊视频和 @ 同一条，或引用视频消息再 @ 机器人。桥下载到 data/videos/（0700/0600，单视频限 50MB、只收 mp4/webm/avi、单条最多 2 个，保留 7 天最多 50 个文件自动清理），用 ffmpeg 均匀抽最多 6 帧 jpg + 抽音轨 mp3（无音轨则无），入队消息带 videos（path/frames/audio/duration），worker 看帧听音后文字回复。帧是均匀抽样，不是逐秒看完。需要本机装 ffmpeg。主人可用；群友默认关（config `video_enabled` 总开关默认开、`guest_video_enabled` 默认关，控制台可调），群友额度单独计、控制台视频组可调：`guest_video_daily_limit` 每人每日默认 2 个、`guest_video_daily_total_limit` 全体每日默认 5 个（0=不限），额度不足文字回复「今天的视频额度用完了，明天再发吧」。下载失败（如 CDN 不可达）入队带 video_urls 签名链接，同图片走主聊天浏览器接力（【待主聊天接力看视频】块），签名链接不写日志、不外发。
-- 往 QQ 发视频：`run-qq.sh send-video --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口 file_type=2，不用 OneBot；占一次被动回复次数，单文件上限 50MB。
+- 往 QQ 发视频：`run-qq.sh send-video --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口 file_type=2，不用 OneBot；占一次被动回复次数。发送上限实测约 10MB（官方接口限制，超限报 40093011；接收下载上限仍是 50MB）：本地文件超 10MB 会自动用 ffmpeg 压缩（720 宽，仍超再 480 宽）后发送，压缩失败明确报错；`--url` 直链无法本地压缩，须直链本身在约 10MB 内。
 - 群友识图单独额度：config `guest_image_daily_limit`（每人每日张数，默认 5，0=不限）、`guest_image_daily_total_limit`（全体每日，默认 20，0=不限），控制台可自由调配；额度不足的图不识图，文字回复告知「今天的识图额度用完了，明天再发吧」，文字部分照常回答。主人识图不受限。
 - 指定群与黑名单：config `group_allowlist` 非空时只响应名单内群的群友（主人不受限），`guest_blocklist` 里的群友一律忽略；控制台可填，一行一个。
 - 长文本按 1500 字分段；分段每段占一次被动回复次数，超长回复注意次数上限。
