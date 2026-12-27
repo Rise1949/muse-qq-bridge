@@ -75,7 +75,8 @@ DEFAULT_CONFIG = {
     "recovery_notice_enabled": True,  # 断线恢复后主动提醒主人开关
     "image_enabled": True,         # 图片识图总开关；False=不下载不接力
     "guest_image_enabled": True,   # 群友可发图开关；False=仅主人识图
-    "instant_no_at_enabled": False,  # 群里不 @ 也能用 /ping /status 秒回
+    "instant_no_at_enabled": False,
+    "ignore_at_all_enabled": True,  # 忽略 @全体成员；False=@全体也唤醒  # 群里不 @ 也能用 /ping /status 秒回
     "ping_reply": "Pong！",        # /ping 秒回文字（可自定义，≤100 字）
     "group_allowlist": [],         # 指定群开关：非空时只响应这些 group_openid
     "guest_blocklist": [],         # 群友黑名单：这些 member_openid 一律忽略
@@ -617,7 +618,7 @@ def event_structure_summary(event: str, data: dict) -> str:
     return json.dumps(summary, ensure_ascii=False)
 
 
-def mentions_bot(data: dict, bot_openid: str = "") -> bool:
+def mentions_bot(data: dict, bot_openid: str = "", ignore_at_all: bool = True) -> bool:
     """判断一条群消息是否 @ 了机器人本身。
 
     开「获取群内全部消息」后，@ 机器人的消息也可能只以
@@ -628,6 +629,13 @@ def mentions_bot(data: dict, bot_openid: str = "") -> bool:
     if isinstance(mentions, list):
         for m in mentions:
             if not isinstance(m, dict):
+                continue
+            # @全体成员 不算 @ 机器人，忽略（除非同时单独 @ 了机器人，
+            # 那会是另一条 mention 记录）。
+            if (ignore_at_all
+                    and (str(m.get("scope") or "").lower() in ("all", "everyone")
+                    or str(m.get("username") or "") in ("全体成员", "@全体成员")
+                    or str(m.get("id") or "").lower() in ("all", "everyone"))):
                 continue
             # is_you 才表示 @ 的是本机器人；bot/is_bot 只表示对方是机器人，
             # 群里 @ 其他机器人（如 MC小助手）时也会为真，不能据此入队。
@@ -993,14 +1001,14 @@ class Bridge:
         # 正文/URL/openid），排查事件分支与附件位置。
         if event in ("GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE") or (
                 event == "GROUP_MESSAGE_CREATE" and (
-                    mentions_bot(data, self.bot_openid)
+                    mentions_bot(data, self.bot_openid, self.cfg.get("ignore_at_all_enabled", True))
                     or re.search(r"<@[^>]+>", data.get("content") or "")
                     or data.get("attachments")
                     or data.get("msg_elements"))):
             log(f"EVENT_STRUCT {event_structure_summary(event, data)}")
         record_context_after = False
         if event == "GROUP_MESSAGE_CREATE" and \
-                not mentions_bot(data, self.bot_openid):
+                not mentions_bot(data, self.bot_openid, self.cfg.get("ignore_at_all_enabled", True)):
             # 群全部消息权限：非 @ 消息默认只记上下文，不回复不唤醒；
             # 开启 instant_no_at_enabled 后，/ping（群友带 60 秒冷却）
             # 与主人 /status 可不 @ 秒回。
