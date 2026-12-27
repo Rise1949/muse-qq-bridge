@@ -1675,23 +1675,42 @@ class Sender:
                    video_url: str = "", video_path: str = "",
                    key: str = "") -> dict:
         """官方机器人发视频：file_type=2，msg_type=7 被动回复。
-        官方接口发送上限实测约 10MB（超限 40093011）；本地文件超限
-        自动 ffmpeg 压缩（720 宽，仍超再 480 宽）后发，失败明确报错。
+        为什么压缩：QQ 官方媒体接口单文件上限实测约 10MB，超限报
+        40093011 直接发不出去，所以本地文件超限先自动 ffmpeg 压缩
+        （720 宽，仍超再 480 宽）再发，失败明确报错；接收下载上限
+        50MB 不变。压缩后发出的，紧接着补一条文字说明压缩原因
+        （未压缩不发；说明发送失败不影响视频已发，只记日志）。
         --url 直链无法本地压缩，须直链本身在约 10MB 内。"""
         if video_path and not Path(video_path).is_file():
             return {"ok": False, "parts": 0,
                     "error": f"视频文件不存在: {video_path}"}
         tmp = ""
+        orig_bytes = 0
         try:
-            if video_path and Path(video_path).is_file() and \
-                    Path(video_path).stat().st_size > SEND_VIDEO_MAX_BYTES:
+            if video_path and Path(video_path).is_file():
+                orig_bytes = Path(video_path).stat().st_size
+            if orig_bytes > SEND_VIDEO_MAX_BYTES:
                 tmp, err = compress_video_for_send(video_path)
                 if err:
                     return {"ok": False, "parts": 0, "error": err}
                 video_path = tmp
-            return self._send_media(session_type, to_openid, msg_id, 2,
-                                    video_url, video_path, key, "视频",
-                                    SEND_VIDEO_MAX_BYTES)
+            result = self._send_media(session_type, to_openid, msg_id, 2,
+                                      video_url, video_path, key, "视频",
+                                      SEND_VIDEO_MAX_BYTES)
+            if tmp and result["ok"] and \
+                    result["error"] != "SEND_ALREADY_SENT":
+                note = (f"原视频 {orig_bytes / 1048576:.1f}MB 超过 QQ "
+                        "官方接口约 10MB 上限，已自动压缩后发送")
+                try:
+                    note_r = self.send(
+                        session_type, to_openid, msg_id, note,
+                        key=f"{key}:compress-note" if key else "")
+                    if not note_r["ok"]:
+                        log(f"send-video 压缩说明发送失败（视频已发）: "
+                            f"{note_r['error']}")
+                except Exception as e:
+                    log(f"send-video 压缩说明发送异常（视频已发）: {e}")
+            return result
         finally:
             if tmp:
                 Path(tmp).unlink(missing_ok=True)

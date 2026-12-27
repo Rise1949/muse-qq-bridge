@@ -726,6 +726,77 @@ class TestPriorityAllowBlockSendImage(unittest.TestCase):
         self.assertEqual(len(b64.b64decode(calls[0][1]["file_data"])), 1024)
         self.assertFalse(small.exists())  # 临时压缩文件已清理
 
+    def _send_video_calls(self, session, big_name, key, note_status=200):
+        big = Path(TMP) / "data" / big_name
+        big.parent.mkdir(parents=True, exist_ok=True)
+        with open(big, "wb") as f:
+            f.seek(qqbot.SEND_VIDEO_MAX_BYTES)
+            f.write(b"x")
+        small = Path(TMP) / "data" / (big_name + ".small.mp4")
+        small.write_bytes(b"\x00" * 1024)
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_VID"})
+            if payload.get("msg_type") == 0:  # 压缩说明文字
+                return note_status, "{}" if note_status < 400 else "err"
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+        orig = qqbot.compress_video_for_send
+        qqbot.compress_video_for_send = lambda path: (str(small), "")
+        try:
+            sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+            r = sender.send_video(session, "TO1", "m-note",
+                                  video_path=str(big), key=key)
+        finally:
+            qqbot.compress_video_for_send = orig
+        return r, calls
+
+    def test_send_video_compressed_sends_note(self):
+        # 压缩后发出：紧接着一条文字说明原因，私聊群聊都发
+        for session, key in (("c2c", "vid-note1"), ("group", "vid-note2")):
+            r, calls = self._send_video_calls(
+                session, f"big-note-{session}.mp4", key)
+            self.assertTrue(r["ok"], r)
+            notes = [p for _, p in calls if p.get("msg_type") == 0]
+            self.assertEqual(len(notes), 1, calls)
+            self.assertIn("超过 QQ 官方接口约 10MB 上限", notes[0]["content"])
+            self.assertIn("已自动压缩后发送", notes[0]["content"])
+            self.assertIn("10.0MB", notes[0]["content"])
+
+    def test_send_video_uncompressed_no_note(self):
+        small = Path(TMP) / "data" / "plain.mp4"
+        small.parent.mkdir(parents=True, exist_ok=True)
+        small.write_bytes(b"\x00" * 1024)
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_VID"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+        sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+        r = sender.send_video("c2c", "USER1", "m-plain",
+                              video_path=str(small), key="vid-plain")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(
+            [p for _, p in calls if p.get("msg_type") == 0], [])
+
+    def test_send_video_note_failure_video_still_ok(self):
+        # 说明发送失败不影响视频已发
+        r, calls = self._send_video_calls(
+            "c2c", "big-note-fail.mp4", "vid-note3", note_status=500)
+        self.assertTrue(r["ok"], r)
+
     def test_send_video_compress_failure_clear_error(self):
         big = Path(TMP) / "data" / "big2.mp4"
         big.parent.mkdir(parents=True, exist_ok=True)
