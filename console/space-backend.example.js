@@ -100,6 +100,8 @@ const actions = {
                             groupAllowlist, guestBlocklist,
                             guestImageDailyLimit,
                             guestImageDailyTotalLimit,
+                            guestVideoDailyLimit,
+                            guestVideoDailyTotalLimit,
                             autoApplyEnabled, autoApplyIntervalMin }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
@@ -128,6 +130,10 @@ const actions = {
         num(guestImageDailyLimit ?? 5, 0, 1000, "每人识图上限"),
       guest_image_daily_total_limit:
         num(guestImageDailyTotalLimit ?? 20, 0, 10000, "全体识图上限"),
+      guest_video_daily_limit:
+        num(guestVideoDailyLimit ?? 2, 0, 1000, "每人视频上限"),
+      guest_video_daily_total_limit:
+        num(guestVideoDailyTotalLimit ?? 5, 0, 10000, "全体视频上限"),
       auto_apply_enabled: !!autoApplyEnabled,
       auto_apply_interval_min:
         num(autoApplyIntervalMin ?? 3, 1, 60, "自动生效检查间隔"),
