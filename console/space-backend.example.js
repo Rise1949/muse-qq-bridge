@@ -99,7 +99,8 @@ const actions = {
                             instantNoAtEnabled, pingReply,
                             groupAllowlist, guestBlocklist,
                             guestImageDailyLimit,
-                            guestImageDailyTotalLimit }) {
+                            guestImageDailyTotalLimit,
+                            autoApplyEnabled, autoApplyIntervalMin }) {
     requireOwner(ctx);
     const num = (v, lo, hi, name) => {
       const n = Number(v);
@@ -127,6 +128,9 @@ const actions = {
         num(guestImageDailyLimit ?? 5, 0, 1000, "每人识图上限"),
       guest_image_daily_total_limit:
         num(guestImageDailyTotalLimit ?? 20, 0, 10000, "全体识图上限"),
+      auto_apply_enabled: !!autoApplyEnabled,
+      auto_apply_interval_min:
+        num(autoApplyIntervalMin ?? 3, 1, 60, "自动生效检查间隔"),
     };
     await store.set("stagedSettings",
       { settings, savedAt: new Date().toISOString() });

@@ -23,6 +23,8 @@
                 --key 幂等键，正文走 stdin
   send-image    被动回复图片：--session/--to/--msg-id/--key + --url 或 --file
   send-video    被动回复视频：--session/--to/--msg-id/--key + --url 或 --file
+  apply-staged  从 stdin 读控制台暂存设置 JSON，校验后写入 config
+                （桥热加载；自动生效定时检查用）
   health        打印健康状态 JSON（不含任何密钥）
   selftest      全链路自检（连接/心跳/token/队列/去重存储）
 """
@@ -93,6 +95,8 @@ DEFAULT_CONFIG = {
     "guest_video_enabled": False,   # 群友可发视频开关；默认关（费额度）
     "guest_video_daily_limit": 2,        # 群友每人每日视频上限（个，0=不限）
     "guest_video_daily_total_limit": 5,  # 群友全体每日视频上限（个，0=不限）
+    "auto_apply_enabled": False,   # 控制台保存后自动生效开关；默认关
+    "auto_apply_interval_min": 3,  # 自动生效检查间隔（分钟，1-60）
 }
 
 
@@ -149,6 +153,83 @@ def save_config(cfg: dict):
     _ensure_dirs()
     _atomic_write(DATA / "config.json",
                   json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+
+
+# 控制台暂存设置可写字段白名单：键 -> (类型, 下限, 上限)。
+# 自动生效只认这些键；owner 绑定等字段永不经暂存改动。
+STAGED_BOOL_KEYS = (
+    "group_enabled", "recovery_notice_enabled", "ignore_at_all_enabled",
+    "image_enabled", "guest_image_enabled", "video_enabled",
+    "guest_video_enabled", "instant_no_at_enabled", "auto_apply_enabled",
+)
+STAGED_INT_KEYS = {
+    "guest_cooldown_secs": (0, 3600),
+    "guest_daily_limit": (1, 10000),
+    "guest_daily_total_limit": (1, 10000),
+    "guest_image_daily_limit": (0, 1000),
+    "guest_image_daily_total_limit": (0, 10000),
+    "guest_video_daily_limit": (0, 1000),
+    "guest_video_daily_total_limit": (0, 10000),
+    "auto_apply_interval_min": (1, 60),
+}
+STAGED_LIST_KEYS = ("group_allowlist", "guest_blocklist")
+
+
+def merge_staged_settings(cfg: dict, staged: dict) -> dict:
+    """把控制台暂存设置校验后并入 config 副本并返回。
+
+    只接受白名单键；类型/范围不对直接抛 ValueError（失败关闭，
+    调用方不得落盘）。未知键忽略（向前兼容新版控制台）。"""
+    if not isinstance(staged, dict):
+        raise ValueError("staged settings 不是对象")
+    out = dict(cfg)
+    for k in STAGED_BOOL_KEYS:
+        if k in staged:
+            if not isinstance(staged[k], bool):
+                raise ValueError(f"{k} 必须是布尔")
+            out[k] = staged[k]
+    for k, (lo, hi) in STAGED_INT_KEYS.items():
+        if k in staged:
+            v = staged[k]
+            if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+                raise ValueError(f"{k} 超出范围 {lo}-{hi}")
+            out[k] = v
+    for k in STAGED_LIST_KEYS:
+        if k in staged:
+            v = staged[k]
+            if not isinstance(v, list) or len(v) > 200 or \
+                    any(not isinstance(x, str) or len(x) > 128 for x in v):
+                raise ValueError(f"{k} 必须是字符串数组（≤200 项、单项≤128 字）")
+            out[k] = list(dict.fromkeys(x.strip() for x in v if x.strip()))
+    if "ping_reply" in staged:
+        v = staged["ping_reply"]
+        if not isinstance(v, str):
+            raise ValueError("ping_reply 必须是字符串")
+        out["ping_reply"] = (v.strip() or "Pong！")[:100]
+    return out
+
+
+def cmd_apply_staged(_args) -> int:
+    """stdin 读暂存设置 JSON -> 校验合并 -> 原子写 config（热加载）。
+    输出只含 auto_apply 开关/间隔，不含其它设置值。"""
+    _ensure_dirs()
+    try:
+        staged = json.loads(sys.stdin.read())
+        # 兼容 getStagedSettings 的 {staged, settings, savedAt} 包装
+        if isinstance(staged, dict) and isinstance(staged.get("settings"), dict):
+            staged = staged["settings"]
+        new_cfg = merge_staged_settings(load_config(), staged)
+    except (ValueError, SystemExit) as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return 1
+    save_config(new_cfg)
+    log("AUTO_APPLY 暂存设置已写入 config（热加载）")
+    print(json.dumps({
+        "ok": True,
+        "auto_apply_enabled": bool(new_cfg.get("auto_apply_enabled", False)),
+        "auto_apply_interval_min": int(new_cfg.get("auto_apply_interval_min", 3)),
+    }, ensure_ascii=False))
+    return 0
 
 
 def record_image_stats(count: int, result: str, clock=time.time):
@@ -2093,6 +2174,8 @@ def cmd_health(_args) -> int:
                           if IMAGE_DIR.is_dir() else 0),
         "video_enabled": bool(cfg.get("video_enabled", True)),
         "guest_video_enabled": bool(cfg.get("guest_video_enabled", False)),
+        "auto_apply_enabled": bool(cfg.get("auto_apply_enabled", False)),
+        "auto_apply_interval_min": int(cfg.get("auto_apply_interval_min", 3)),
         "videos_stored": (len([p for p in VIDEO_DIR.iterdir() if p.is_file()])
                           if VIDEO_DIR.is_dir() else 0),
     }, ensure_ascii=False))
@@ -2107,6 +2190,7 @@ def main() -> int:
     sub.add_parser("daemon-start")
     sub.add_parser("daemon-stop")
     sub.add_parser("health")
+    sub.add_parser("apply-staged")
     sub.add_parser("selftest")
     sp = sub.add_parser("send")
     sp.add_argument("--session", choices=["c2c", "group"], required=True)
@@ -2134,6 +2218,7 @@ def main() -> int:
         "daemon-start": cmd_daemon_start,
         "daemon-stop": cmd_daemon_stop,
         "health": cmd_health,
+        "apply-staged": cmd_apply_staged,
         "selftest": cmd_selftest,
         "send": cmd_send,
         "send-image": cmd_send_image,

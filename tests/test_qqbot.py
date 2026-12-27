@@ -905,3 +905,38 @@ class TestVideos(unittest.TestCase):
                                video_url="https://example.com/a.mp4",
                                key="vid1")
         self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
+
+
+class TestAutoApply(unittest.TestCase):
+    def test_defaults_off_interval_3(self):
+        self.assertFalse(qqbot.DEFAULT_CONFIG["auto_apply_enabled"])
+        self.assertEqual(qqbot.DEFAULT_CONFIG["auto_apply_interval_min"], 3)
+
+    def test_merge_staged_whitelist(self):
+        cfg = make_cfg(owner_c2c_openid="OWNER1")
+        out = qqbot.merge_staged_settings(cfg, {
+            "auto_apply_enabled": True, "auto_apply_interval_min": 10,
+            "group_enabled": False, "guest_cooldown_secs": 30,
+            "group_allowlist": [" G1 ", "G1", ""],
+            "owner_c2c_openid": "HACKER", "unknown_future_key": 1})
+        self.assertTrue(out["auto_apply_enabled"])
+        self.assertEqual(out["auto_apply_interval_min"], 10)
+        self.assertFalse(out["group_enabled"])
+        self.assertEqual(out["group_allowlist"], ["G1"])
+        # owner 绑定永不经暂存改动，未知键忽略
+        self.assertEqual(out["owner_c2c_openid"], "OWNER1")
+        self.assertNotIn("unknown_future_key", out)
+
+    def test_merge_staged_rejects_bad(self):
+        cfg = make_cfg()
+        for bad in ({"auto_apply_enabled": "yes"},
+                    {"auto_apply_interval_min": 0},
+                    {"auto_apply_interval_min": 61},
+                    {"auto_apply_interval_min": True},
+                    {"guest_daily_limit": 0},
+                    {"group_allowlist": "G1"},
+                    {"ping_reply": 123}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                qqbot.merge_staged_settings(cfg, bad)
+        with self.assertRaises(ValueError):
+            qqbot.merge_staged_settings(cfg, ["not-a-dict"])
