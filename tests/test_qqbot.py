@@ -97,6 +97,41 @@ class TestEvents(unittest.TestCase):
             "author": {"member_openid": sender},
             "timestamp": "2026-12-23T21:00:00+08:00"})
 
+    def test_voice_asr_text_queued(self):
+        e = self.bridge.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "v1", "content": "",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{
+                "content_type": "voice",
+                "url": "https://example.com/a.silk",
+                "voice_wav_url": "https://example.com/a.wav",
+                "asr_refer_text": "明天记得开会"}],
+            "timestamp": "2026-12-29T01:30:00+08:00"})
+        self.assertIn("[语音转文字] 明天记得开会", e["content"])
+        self.assertEqual(e["voices"], [])
+
+    def test_voice_no_asr_downloads_wav(self):
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C")
+        wav = b"RIFF" + b"\x24\x00\x00\x00" + b"WAVEfmt "
+        b = qqbot.Bridge(
+            cfg, queue=self.queue, clock=time.time,
+            voice_fetcher=lambda u: wav,
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-voice-{self.id()}.json",
+                clock=self.clock))
+        e = b.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "v2", "content": "",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{
+                "content_type": "voice",
+                "url": "https://example.com/a.silk",
+                "voice_wav_url": "https://example.com/a.wav",
+                "asr_refer_text": ""}],
+            "timestamp": "2026-12-29T01:30:00+08:00"})
+        self.assertEqual(len(e["voices"]), 1)
+        self.assertTrue(e["voices"][0].endswith(".wav"))
+        self.assertTrue(Path(e["voices"][0]).is_file())
+
     def test_owner_c2c_queued(self):
         e = self.c2c("OWNER_C2C")
         self.assertEqual(e["role"], "owner")

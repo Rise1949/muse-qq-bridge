@@ -71,6 +71,8 @@ VIDEO_KEEP_MAX = 50  # 视频文件（含帧/音频）最多保留数
 VIDEO_MAX_FRAMES = 6  # 抽帧上限
 MAX_VOICE_BYTES = 10 * 1024 * 1024  # 发语音上限（接口实测约 10MB）
 VOICE_EXTS = {".mp3", ".wav", ".ogg", ".silk", ".slk", ".amr"}
+VOICE_DIR = DATA / "voices"  # 收到的语音落盘处（0700，文件 0600）
+MAX_VOICES_PER_MSG = 2
 # 网关加固：握手/Hello/发送/收帧全设超时，任一环节卡死都断开重连，
 # 不让进程活着但连接假死（看门狗只能靠心跳过期杀进程兜底）。
 WS_OPEN_TIMEOUT = 20      # WebSocket 握手超时（秒）
@@ -105,6 +107,7 @@ DEFAULT_CONFIG = {
     "guest_voice_enabled": False,  # 群友可要求语音回复；默认关（费额度）
     "auto_voice_reply_enabled": False,  # 是否使用语音回复（按概率）；默认关
     "voice_reply_probability": 30,  # 语音触发概率 %（0-100，控制台可调）
+    "voice_receive_enabled": True,  # 收语音（QQ 自带转写）；默认开
     "auto_apply_enabled": False,   # 控制台保存后自动生效开关；默认关
     "auto_apply_interval_min": 3,  # 自动生效检查间隔（分钟，1-60）
 }
@@ -172,7 +175,7 @@ STAGED_BOOL_KEYS = (
     "image_enabled", "guest_image_enabled", "video_enabled",
     "guest_video_enabled", "instant_no_at_enabled", "auto_apply_enabled",
     "voice_reply_enabled", "guest_voice_enabled",
-    "auto_voice_reply_enabled",
+    "auto_voice_reply_enabled", "voice_receive_enabled",
 )
 STAGED_INT_KEYS = {
     "guest_cooldown_secs": (0, 3600),
@@ -1322,9 +1325,116 @@ def compress_video_for_send(video_path: str, max_bytes=SEND_VIDEO_MAX_BYTES,
     return "", f"视频自动压缩失败（{last_err}），请手动压到 10MB 内再发"
 
 
+# ---------------------------------------------------------------- 语音附件（收）
+def extract_voice_attachments(data: dict) -> list:
+    """提取语音附件 [{url, wav_url, asr_text}]：消息本体 + 引用消息。
+    官方附件 content_type=voice，自带 asr_refer_text（腾讯转写，免费）
+    与 voice_wav_url（SILK 转 WAV 的下载地址）。按 url 去重。"""
+    found, seen = [], set()
+
+    def scan(atts):
+        if not isinstance(atts, list):
+            return
+        for a in atts:
+            if not isinstance(a, dict):
+                continue
+            ctype = str(a.get("content_type") or a.get("mime_type")
+                        or "").lower()
+            if ctype != "voice" and not ctype.startswith("audio/"):
+                continue
+            url = (a.get("url") or a.get("download_url")
+                   or a.get("file_url") or "")
+            wav_url = a.get("voice_wav_url") or ""
+            key = wav_url or url
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            found.append({
+                "url": url, "wav_url": wav_url,
+                "asr_text": str(a.get("asr_refer_text") or "").strip(),
+            })
+
+    def walk(obj, depth=0):
+        if depth > 6 or not isinstance(obj, dict):
+            return
+        scan(obj.get("attachments"))
+        for key in ("msg_elements", "elements"):
+            child = obj.get(key)
+            if isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+        for key in ("parallel_message", "message_reference", "reference",
+                    "quote", "quoted_message"):
+            child = obj.get(key)
+            if isinstance(child, dict):
+                walk(child, depth + 1)
+            elif isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+
+    walk(data)
+    return found
+
+
+def sniff_voice_ext(blob: bytes) -> str:
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WAVE":
+        return ".wav"
+    if blob[:3] == b"ID3" or blob[:2] in (b"\xff\xfb", b"\xff\xf3"):
+        return ".mp3"
+    if blob[:4] == b"OggS":
+        return ".ogg"
+    if blob[:5] == b"#!AMR":
+        return ".amr"
+    if b"SILK" in blob[:16]:
+        return ".silk"
+    return ""
+
+
+def download_voice_detailed(url: str, fetcher=None, clock=time.time,
+                            voice_dir=None):
+    """下载语音到 data/voices/（0700/0600），返回 (路径或 None, 原因)。
+    转写为空时兜底：worker 拿本地音频自己听/转写。"""
+    if not url.startswith(("https://", "http://")):
+        return None, "bad_scheme"
+    fetch = fetcher or (lambda u: _fetch_image_bytes(u, MAX_VOICE_BYTES))
+    try:
+        blob = fetch(url)
+    except ValueError:
+        return None, "too_large"
+    except ImageFetchError as e:
+        return None, e.reason
+    except Exception as e:
+        return None, _classify_fetch_error(e)
+    if not blob:
+        return None, "empty"
+    if len(blob) > MAX_VOICE_BYTES:
+        return None, "too_large"
+    ext = sniff_voice_ext(blob)
+    if not ext:
+        return None, "bad_format"
+    d = Path(voice_dir) if voice_dir else VOICE_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    name = f"{int(clock())}-{os.urandom(6).hex()}{ext}"
+    path = d / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, blob)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    cleanup_images(image_dir=d, clock=clock)
+    return str(path), ""
+
+
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
-                 image_fetcher=None, video_fetcher=None, bot_openid=None,
+                 image_fetcher=None, video_fetcher=None, voice_fetcher=None,
+                 bot_openid=None,
                  instant_sender=None, seen_store=None,
                  watch_config=False):
         self.cfg = cfg if cfg is not None else load_config()
@@ -1333,6 +1443,7 @@ class Bridge:
         self._clock = clock
         self._image_fetcher = image_fetcher
         self._video_fetcher = video_fetcher
+        self._voice_fetcher = voice_fetcher
         self._seen = seen_store or SeenStore(clock=clock)
         self.instant_sender = instant_sender  # /ping /status 秒回发送器
         self._instant_last = {}  # 群友秒回冷却 sender -> ts（60 秒）
@@ -1420,6 +1531,11 @@ class Bridge:
                     record_group_context(
                         data.get("group_openid", ""), sender0, content0)
                     return {"instant": cmd0, "message_id": data["id"]}
+            if not content0:
+                vatts0 = extract_voice_attachments(data)
+                if vatts0:
+                    asr0 = vatts0[0]["asr_text"]
+                    content0 = (f"[语音转文字] {asr0}" if asr0 else "[语音]")
             record_group_context(
                 data.get("group_openid", ""), sender0, content0)
             return None
@@ -1584,6 +1700,33 @@ class Bridge:
             note = (f"[有 {len(video_urls)} 个视频本地下载失败，"
                     "链接在 video_urls 里，走主聊天接力看视频]")
             content = f"{content}\n{note}" if content else note
+        # 语音附件：优先用 QQ 自带转写 asr_refer_text 当消息正文；
+        # 转写为空才下载 WAV 让 worker 自己听。群友同样计入文字额度。
+        voices = []
+        vatts_voice = extract_voice_attachments(data)
+        if vatts_voice:
+            log(f"VOICE_FOUND count={len(vatts_voice)} "
+                f"asr={sum(1 for a in vatts_voice if a['asr_text'])}")
+        if vatts_voice and not self.cfg.get("voice_receive_enabled", True):
+            note = "[有语音消息，但收语音未开启；请文字回复提示]"
+            content = f"{content}\n{note}" if content else note
+            vatts_voice = []
+        for att in vatts_voice[:MAX_VOICES_PER_MSG]:
+            if att["asr_text"]:
+                line = f"[语音转文字] {att['asr_text']}"
+                content = f"{content}\n{line}" if content else line
+            else:
+                pth, why = download_voice_detailed(
+                    att["wav_url"] or att["url"],
+                    fetcher=self._voice_fetcher, clock=self._clock)
+                if pth:
+                    voices.append(pth)
+                else:
+                    log(f"VOICE_FAIL reason={why}")
+                    note = "[有语音消息但转写为空且下载失败，听不到内容]"
+                    content = f"{content}\n{note}" if content else note
+        if voices and not content:
+            content = "[语音]"
         if session_type == "group":
             ctx = recent_group_context(group_openid)
             if ctx:
@@ -1602,10 +1745,12 @@ class Bridge:
             "image_urls": image_urls,  # 下载失败兜底链接（带签名，勿外发）
             "videos": videos,  # [{path,frames,audio,duration}] worker 看帧听音
             "video_urls": video_urls,  # 下载失败兜底（带签名，勿外发）
+            "voices": voices,  # 转写为空时下载的本地音频，worker 自己听
         }
         n = self.queue.append(entry)
         log(f"QUEUED {session_type} role={role} pending={n} "
-            f"images={len(images)} videos={len(videos)}")
+            f"images={len(images)} videos={len(videos)} "
+            f"voices={len(voices)}")
         if record_context_after:
             record_group_context(group_openid, sender,
                                  (data.get("content") or "").strip())
@@ -2386,6 +2531,8 @@ def cmd_health(_args) -> int:
             cfg.get("auto_voice_reply_enabled", False)),
         "voice_reply_probability": int(
             cfg.get("voice_reply_probability", 30)),
+        "voice_receive_enabled": bool(
+            cfg.get("voice_receive_enabled", True)),
         "auto_apply_enabled": bool(cfg.get("auto_apply_enabled", False)),
         "auto_apply_interval_min": int(cfg.get("auto_apply_interval_min", 3)),
         "videos_stored": (len([p for p in VIDEO_DIR.iterdir() if p.is_file()])
