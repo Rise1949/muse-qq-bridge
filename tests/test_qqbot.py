@@ -722,6 +722,60 @@ class TestPriorityAllowBlockSendImage(unittest.TestCase):
         self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
         self.assertEqual(len(calls), 2)
 
+    def _voice_sender(self, calls):
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_VOICE"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+
+        return qqbot.Sender(FakeTM(), http_post=fake_post)
+
+    def test_send_voice_passive_and_proactive(self):
+        qqbot.save_config(make_cfg())
+        calls = []
+        sender = self._voice_sender(calls)
+        r = sender.send_voice("group", "GRP", "m1",
+                              voice_url="https://example.com/a.mp3",
+                              key="voice1")
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls[0][1]["file_type"], 3)
+        self.assertEqual(calls[1][1]["msg_type"], 7)
+        self.assertEqual(calls[1][1]["msg_id"], "m1")
+        # 主动发送不带 msg_id/msg_seq
+        r2 = sender.send_voice("group", "GRP",
+                               voice_url="https://example.com/a.mp3",
+                               key="voice2", proactive=True)
+        self.assertTrue(r2["ok"])
+        self.assertNotIn("msg_id", calls[3][1])
+        self.assertNotIn("msg_seq", calls[3][1])
+        # 被动缺 msg_id 拒绝
+        r3 = sender.send_voice("group", "GRP",
+                               voice_url="https://example.com/a.mp3")
+        self.assertFalse(r3["ok"])
+
+    def test_send_voice_disabled_and_bad_ext(self):
+        calls = []
+        sender = self._voice_sender(calls)
+        qqbot.save_config(make_cfg(voice_reply_enabled=False))
+        try:
+            r = sender.send_voice("c2c", "U1", "m1",
+                                  voice_url="https://example.com/a.mp3")
+            self.assertFalse(r["ok"])
+            self.assertEqual(calls, [])
+        finally:
+            qqbot.save_config(make_cfg())
+        bad = Path(TMP) / "data" / "note.txt"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"hello")
+        r2 = sender.send_voice("c2c", "U1", "m1", voice_path=str(bad))
+        self.assertFalse(r2["ok"])
+        self.assertIn("mp3", r2["error"])
+
     def test_send_video_oversize_auto_compress(self):
         # 本地文件超 10MB：自动压缩后发压缩版，临时文件用完删除
         big = Path(TMP) / "data" / "big.mp4"

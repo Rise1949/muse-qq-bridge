@@ -23,6 +23,9 @@
                 --key 幂等键，正文走 stdin
   send-image    被动回复图片：--session/--to/--msg-id/--key + --url 或 --file
   send-video    被动回复视频：--session/--to/--msg-id/--key + --url 或 --file
+  send-voice    发语音条：--session/--to/--key + --url 或 --file；
+                被动回复带 --msg-id，主动发送加 --proactive（群需群主
+                打开「机器人主动在群聊内发言」）
   apply-staged  从 stdin 读控制台暂存设置 JSON，校验后写入 config
                 （桥热加载；自动生效定时检查用）
   health        打印健康状态 JSON（不含任何密钥）
@@ -66,6 +69,8 @@ MAX_VIDEOS_PER_MSG = 2  # 单条消息最多下载视频数
 VIDEO_KEEP_DAYS = 7
 VIDEO_KEEP_MAX = 50  # 视频文件（含帧/音频）最多保留数
 VIDEO_MAX_FRAMES = 6  # 抽帧上限
+MAX_VOICE_BYTES = 10 * 1024 * 1024  # 发语音上限（接口实测约 10MB）
+VOICE_EXTS = {".mp3", ".wav", ".ogg", ".silk", ".slk", ".amr"}
 # 网关加固：握手/Hello/发送/收帧全设超时，任一环节卡死都断开重连，
 # 不让进程活着但连接假死（看门狗只能靠心跳过期杀进程兜底）。
 WS_OPEN_TIMEOUT = 20      # WebSocket 握手超时（秒）
@@ -96,6 +101,10 @@ DEFAULT_CONFIG = {
     "guest_video_enabled": False,   # 群友可发视频开关；默认关（费额度）
     "guest_video_daily_limit": 2,        # 群友每人每日视频上限（个，0=不限）
     "guest_video_daily_total_limit": 5,  # 群友全体每日视频上限（个，0=不限）
+    "voice_reply_enabled": True,   # 发语音总开关；False=send-voice 拒绝
+    "guest_voice_enabled": False,  # 群友可要求语音回复；默认关（费额度）
+    "auto_voice_reply_enabled": False,  # 是否使用语音回复（按概率）；默认关
+    "voice_reply_probability": 30,  # 语音触发概率 %（0-100，控制台可调）
     "auto_apply_enabled": False,   # 控制台保存后自动生效开关；默认关
     "auto_apply_interval_min": 3,  # 自动生效检查间隔（分钟，1-60）
 }
@@ -162,6 +171,8 @@ STAGED_BOOL_KEYS = (
     "group_enabled", "recovery_notice_enabled", "ignore_at_all_enabled",
     "image_enabled", "guest_image_enabled", "video_enabled",
     "guest_video_enabled", "instant_no_at_enabled", "auto_apply_enabled",
+    "voice_reply_enabled", "guest_voice_enabled",
+    "auto_voice_reply_enabled",
 )
 STAGED_INT_KEYS = {
     "guest_cooldown_secs": (0, 3600),
@@ -172,6 +183,7 @@ STAGED_INT_KEYS = {
     "guest_video_daily_limit": (0, 1000),
     "guest_video_daily_total_limit": (0, 10000),
     "auto_apply_interval_min": (1, 60),
+    "voice_reply_probability": (0, 100),
 }
 STAGED_LIST_KEYS = ("group_allowlist", "guest_blocklist")
 
@@ -1743,6 +1755,34 @@ class Sender:
                                 image_url, image_path, key, "图片",
                                 MAX_IMAGE_BYTES)
 
+    def send_voice(self, session_type: str, to_openid: str,
+                   msg_id: str = "", voice_url: str = "",
+                   voice_path: str = "", key: str = "",
+                   proactive: bool = False) -> dict:
+        """官方机器人发语音条：file_type=3，msg_type=7。
+        mp3 直传实测可发（2026-12-29 群主动发送 HTTP 200），不用转
+        silk。被动回复带 msg_id 占一次回复次数；proactive=True 不带
+        msg_id 主动发送（群需群主打开主动发言开关，私聊有主动配额）。
+        voice_reply_enabled 关时拒绝。"""
+        cfg = load_config()
+        if not cfg.get("voice_reply_enabled", True):
+            return {"ok": False, "parts": 0,
+                    "error": "发语音已在控制台关闭（voice_reply_enabled）"}
+        if not proactive and not msg_id:
+            return {"ok": False, "parts": 0,
+                    "error": "被动回复语音需要 --msg-id，主动发送加 --proactive"}
+        if voice_path:
+            vp = Path(voice_path)
+            if not vp.is_file():
+                return {"ok": False, "parts": 0,
+                        "error": f"语音文件不存在: {voice_path}"}
+            if vp.suffix.lower() not in VOICE_EXTS:
+                return {"ok": False, "parts": 0,
+                        "error": "语音只支持 mp3/wav/ogg/silk/amr"}
+        return self._send_media(session_type, to_openid, msg_id, 3,
+                                voice_url, voice_path, key, "语音",
+                                MAX_VOICE_BYTES, proactive=proactive)
+
     def send_video(self, session_type: str, to_openid: str, msg_id: str,
                    video_url: str = "", video_path: str = "",
                    key: str = "") -> dict:
@@ -1788,8 +1828,11 @@ class Sender:
                 Path(tmp).unlink(missing_ok=True)
 
     def _send_media(self, session_type, to_openid, msg_id, file_type,
-                    media_url, media_path, key, label, max_bytes) -> dict:
-        """官方媒体接口（不用 OneBot）：上传拿 file_info 再被动回复。"""
+                    media_url, media_path, key, label, max_bytes,
+                    proactive=False) -> dict:
+        """官方媒体接口（不用 OneBot）：上传拿 file_info 再发送。
+        proactive=False 被动回复（带 msg_id/msg_seq）；True 主动发送
+        （不带 msg_id，群需群主打开主动发言开关）。"""
         _ensure_dirs()
         if key:
             ledger = self._load_json(self._ledger_path, {})
@@ -1825,9 +1868,10 @@ class Sender:
             if not file_info:
                 return {"ok": False, "parts": 0,
                         "error": f"上传无 file_info: {body[:200]}"}
-            payload = {"msg_type": 7, "media": {"file_info": file_info},
-                       "msg_id": msg_id,
-                       "msg_seq": self._next_seq(msg_id)}
+            payload = {"msg_type": 7, "media": {"file_info": file_info}}
+            if not proactive:
+                payload["msg_id"] = msg_id
+                payload["msg_seq"] = self._next_seq(msg_id)
             status, body = self._http_post(
                 f"{base}/messages", headers, payload)
             if status >= 400:
@@ -1896,6 +1940,22 @@ def cmd_send_image(args) -> int:
     result = sender.send_image(args.session, args.to, args.msg_id,
                                image_url=args.url, image_path=args.file,
                                key=args.key)
+    if result["error"] == "SEND_ALREADY_SENT":
+        print("SEND_ALREADY_SENT")
+        return 0
+    if not result["ok"]:
+        print(f"SEND_FAILED {result['error']}", file=sys.stderr)
+        return 1
+    print("SEND_OK parts=1")
+    return 0
+
+
+def cmd_send_voice(args) -> int:
+    app_id, app_secret = decrypt_secret()
+    sender = Sender(TokenManager(app_id, app_secret))
+    result = sender.send_voice(args.session, args.to, args.msg_id,
+                               voice_url=args.url, voice_path=args.file,
+                               key=args.key, proactive=args.proactive)
     if result["error"] == "SEND_ALREADY_SENT":
         print("SEND_ALREADY_SENT")
         return 0
@@ -2320,6 +2380,12 @@ def cmd_health(_args) -> int:
                           if IMAGE_DIR.is_dir() else 0),
         "video_enabled": bool(cfg.get("video_enabled", True)),
         "guest_video_enabled": bool(cfg.get("guest_video_enabled", False)),
+        "voice_reply_enabled": bool(cfg.get("voice_reply_enabled", True)),
+        "guest_voice_enabled": bool(cfg.get("guest_voice_enabled", False)),
+        "auto_voice_reply_enabled": bool(
+            cfg.get("auto_voice_reply_enabled", False)),
+        "voice_reply_probability": int(
+            cfg.get("voice_reply_probability", 30)),
         "auto_apply_enabled": bool(cfg.get("auto_apply_enabled", False)),
         "auto_apply_interval_min": int(cfg.get("auto_apply_interval_min", 3)),
         "videos_stored": (len([p for p in VIDEO_DIR.iterdir() if p.is_file()])
@@ -2357,6 +2423,16 @@ def main() -> int:
     sv.add_argument("--key", default="")
     sv.add_argument("--url", default="", help="视频直链")
     sv.add_argument("--file", default="", help="本地视频路径")
+    svo = sub.add_parser("send-voice")
+    svo.add_argument("--session", choices=["c2c", "group"], required=True)
+    svo.add_argument("--to", required=True)
+    svo.add_argument("--msg-id", default="",
+                     help="被动回复的原消息 ID；主动发送可省")
+    svo.add_argument("--key", default="")
+    svo.add_argument("--url", default="", help="语音直链")
+    svo.add_argument("--file", default="", help="本地语音路径 mp3/wav/ogg/silk")
+    svo.add_argument("--proactive", action="store_true",
+                     help="主动发送（不带 msg_id；群需群主打开主动发言开关）")
     args = ap.parse_args()
     return {
         "init-secret": cmd_init_secret,
@@ -2369,6 +2445,7 @@ def main() -> int:
         "send": cmd_send,
         "send-image": cmd_send_image,
         "send-video": cmd_send_video,
+        "send-voice": cmd_send_voice,
     }[args.cmd](args)
 
 
