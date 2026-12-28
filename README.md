@@ -38,7 +38,7 @@ V1.4 含：视频接收理解+发送、自动生效开关（默认关）+自定�
 ## 目录
 - `code/qqbot.py` — 桥程序（daemon / send / init-secret / health）
 - `data/`（0700）— secret.enc（AES-256-GCM 密文）、.key（解密密钥，与密文分开存）、config.json、状态与日志；文件均 0600
-- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（2 分钟看门狗）、两份 hook 定义草案（enabled=false，未启用）
+- `hook-scripts/` — qq-watch.sh（5 秒查队列）、qq-maintenance.sh（2 分钟看门狗）、qq-console-apply.hook.json（10 秒盯控制台暂存，有保存才唤醒应用）、三份 hook 定义草案
 - `tests/test_qqbot.py` — mock 测试（假数据，不连网）
 - `run-qq.sh` — 统一入口（自有 venv）
 
@@ -53,7 +53,7 @@ V1.4 含：视频接收理解+发送、自动生效开关（默认关）+自定�
 2. 凭证初始化：用户在安全入口运行 `run-qq.sh init-secret` 填 AppID/AppSecret（不回显，直接 AES 加密落盘）。不要把密钥发聊天。
 3. 启动 daemon：`run-qq.sh daemon-start`，`run-qq.sh health` 确认 connected。
 4. 首次绑定主人：用户用 QQ 私聊新机器人发一条消息 → 主对话读 data/unknown-senders.log 核对 openid → 填入 data/config.json 的 owner_c2c_openid；再让用户在群里 @ 机器人一次，同样核对 member_openid 填入 owner_group_openids（私聊与群聊是两个 ID 空间，都要填）。重启 daemon 生效（config 启动时加载）。
-5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按两份 .hook.json 草案创建 hook 并启用。
+5. 启用 hook：复制 hook-scripts/qq-watch.sh → ~/hooks/scripts/qq-bridge-watch.sh、qq-maintenance.sh → ~/hooks/scripts/qq-bridge-maintenance.sh，按三份 .hook.json 草案创建 hook 并启用（qq-console-apply 脚本内嵌在草案 script 字段，控制台 Space slug 与 app.db 路径按实际部署改）。
 6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。
 
 ## 已知限制

@@ -41,10 +41,11 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 ./run-qq.sh health   # 确认 state=connected、secret_initialized=true
 ```
 
-### 6. 装两个 hook
+### 6. 装三个 hook
 - `qq-bridge-watch`：每 5 秒查 pending 队列，有消息唤醒你处理并回复。脚本复制 `hook-scripts/qq-watch.sh`，定义照 `hook-scripts/qq-bridge-watch.hook.json`（enabled 改 true，路径按实际部署改）。
 - `qq-bridge-maintenance`：每 30 秒看门狗，daemon 心跳超时自动拉起，队列积压超 5 分钟告警。脚本复制 `hook-scripts/qq-maintenance.sh`，定义照 `hook-scripts/qq-bridge-maintenance.hook.json`。
-- 两个 hook 都是本地脚本轮询：无消息时静默、零额度；只有真消息唤醒或故障告警才消耗额度。先向用户说明这一点再启用。
+- `qq-console-apply`：每 10 秒只读盯控制台暂存表（staged_settings/staged_secret），无暂存零唤醒，有保存才唤醒你应用设置/搬运密钥并同步控制台。定义照 `hook-scripts/qq-console-apply.hook.json`，脚本内嵌 script 字段，控制台 slug 与 app.db 路径按实际部署改。
+- 三个 hook 都是本地脚本轮询：无消息/无暂存时静默、零额度；只有真消息、保存或故障告警才消耗额度。先向用户说明这一点再启用。
 - worker 处理规矩（写进 watch 的 prompt）：原子认领 pending 为 processing 并续租；主人消息可干活，群友受限只闲聊；回复前合并连发最多 3 轮；用 `run-qq.sh send` 被动回复（msg_id 幂等键防重复）；处理完删 processing；告警只报主聊天，不往 QQ 发。
 
 ### 7. 首次绑定主人
