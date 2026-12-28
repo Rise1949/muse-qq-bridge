@@ -577,6 +577,35 @@ class TestInstantAndSeen(unittest.TestCase):
         self.assertEqual(qqbot.instant_command("/ping 一下"), "")
         self.assertEqual(qqbot.instant_command("你好"), "")
 
+    def test_translate_faces(self):
+        t = qqbot.translate_faces
+        # ext 自带名字优先
+        self.assertEqual(
+            t('哈哈<faceType=1,faceId="13",ext="eyJ0ZXh0IjogIi/lkbLniZkifQ==">'),
+            "哈哈[表情: 呲牙]")
+        # ext 无名字时按 faceId 查表
+        self.assertEqual(
+            t('<faceType=1,faceId="178",ext="eyJ0ZXh0IjogIiJ9">'),
+            "[表情: 斜眼笑]")
+        # 自定义大表情包只留占位，不查 faceId 表
+        self.assertEqual(
+            t('<faceType=6,faceId="0",ext="eyJ0ZXh0IjogIiJ9">'),
+            "[表情包]")
+        self.assertEqual(t("<faceType=6>"), "[表情包]")
+        # 表里没有的降级为 [表情]，原始标记不外泄
+        self.assertEqual(t('<faceType=1,faceId="9999">'), "[表情]")
+        # Unicode emoji 与普通文本不动
+        self.assertEqual(t("🐒🐒 你好"), "🐒🐒 你好")
+        self.assertEqual(t(""), "")
+
+    def test_group_context_stores_translated_faces(self):
+        qqbot.record_group_context(
+            "GRP_FACE", "SENDER1",
+            '看这个<faceType=6,faceId="0",ext="eyJ0ZXh0IjogIiJ9">')
+        ctx = qqbot.recent_group_context("GRP_FACE")
+        self.assertIn("看这个[表情包]", ctx)
+        self.assertNotIn("faceType", ctx)
+
 
 class TestInstantNoAt(unittest.TestCase):
     def setUp(self):
