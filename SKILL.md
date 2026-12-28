@@ -1,6 +1,6 @@
 # Muse QQ 桥 V1.5 — 自动部署说明书（写给 Muse）
 
-用户把本仓库链接发给你、说“装这个”时，照本说明书自动部署。目标：把 Muse 接入 QQ 官方机器人，私聊 + 群聊 @ 都能用，权限分级写死在桥里。部署全程陪用户走完，用户只需在 QQ 开放平台建机器人、录密钥、发测试消息。**先问用户要私聊+群聊还是仅私聊、是否创建控制台空间**（自动生效开关在控制台里，默认关，见下「自动生效」）（说明用途：录密钥、看状态、改开关；代价：多一个空间，设置改动需回主聊天告诉 Muse 执行才生效（保存只是暂存，不会自动生效）。选不要则跳过空间，密钥走 Muse 安全录入流程，设置在主聊天改，状态问 Muse 查），按选择走对应路径，不要默认拉群。
+用户把本仓库链接发给你、说“装这个”时，照本说明书自动部署。目标：把 Muse 接入 QQ 官方机器人，私聊 + 群聊 @ 都能用，权限分级写死在桥里。部署全程陪用户走完，用户只需在 QQ 开放平台建机器人、录密钥、发测试消息。**先问用户要私聊+群聊还是仅私聊、是否创建控制台空间**（说明用途：录密钥、看状态、改开关；代价：多一个空间。保存后脚本盯暂存自动唤醒 Muse 应用生效，无开关、不用回主聊天喊。选不要则跳过空间，密钥走 Muse 安全录入流程，设置在主聊天改，状态问 Muse 查），按选择走对应路径，不要默认拉群。
 
 ## 安全红线（先读）
 
@@ -62,10 +62,11 @@ venv/bin/python -m unittest discover tests   # 必须全过才继续
 
 ## 日常运维
 
-- **改设置**：群聊开关（`group_enabled`）、恢复提醒（`recovery_notice_enabled`）、识图开关（`image_enabled` 默认开，关=不下载不接力；`guest_image_enabled` 默认开，关=仅主人识图）、视频开关（`video_enabled` 默认开；`guest_video_enabled` 默认关，群友额度控制台可调：`guest_video_daily_limit` 每人每天默认 2、`guest_video_daily_total_limit` 全体默认 5，0=不限）、群友冷却/上限、秒回指令（`instant_no_at_enabled` 默认关、`ping_reply` 默认 Pong！）。有控制台的在「权限」区改并保存——**保存只是暂存，不会自动生效，用户必须回主聊天告诉 Muse 一声**，你再调 getStagedSettings 取走写进 config.json（桥热加载，不用重启 daemon），清暂存，并 pushStatus 同步 settings 与今日识图次数/最近结果；无控制台的用户在主聊天说，你直接改 config。改完回读 health 并告知用户。
+- **改设置**：群聊开关（`group_enabled`）、恢复提醒（`recovery_notice_enabled`）、识图开关（`image_enabled` 默认开，关=不下载不接力；`guest_image_enabled` 默认开，关=仅主人识图）、视频开关（`video_enabled` 默认开；`guest_video_enabled` 默认关，群友额度控制台可调：`guest_video_daily_limit` 每人每天默认 2、`guest_video_daily_total_limit` 全体默认 5，0=不限）、群友冷却/上限、秒回指令（`instant_no_at_enabled` 默认关、`ping_reply` 默认 Pong！）。有控制台的在「权限」区改并保存——**保存后 hook 脚本 qq-console-apply 自动唤醒 worker 应用**（getStagedSettings 取走、apply-staged 写 config 热加载、清暂存、pushStatus 同步），不用用户回主聊天喊；无控制台的用户在主聊天说，你直接改 config。改完回读 health 并告知用户。
 - **换密钥**：开放平台重置 AppSecret 后，在控制台重新录入，走第 4 步搬运流程，重启 daemon。
 - **掉线**：桥有自动重连（1 秒起退避）和 30 秒看门狗。用户说 QQ 没回复时先查 `./run-qq.sh health` 和 `data/bridge.log` 尾部；掉线期间的消息 QQ 不一定补投，让用户重发。
-- **自动生效（控制台开关，默认关）**：控制台权限区有开关「保存设置后自动生效」（autoApplyEnabled→`auto_apply_enabled`，默认关）+ 检查间隔选择（autoApplyIntervalMin→`auto_apply_interval_min`，1/3/5/10 分钟档位，默认 3），字段贯通 saveSettings/getStagedSettings/getStatus/pushStatus。检查任务默认停用、不要部署时就建：开关关着零消耗、不检查。用户在控制台打开开关并回主聊天告诉你后，才建/启动定时检查任务（间隔=auto_apply_interval_min，默认每 3 分钟）：读 config 开关并取暂存设置，开关开且有暂存就把 settings 经 stdin 传 `run-qq.sh apply-staged` 校验写入 config（桥热加载）、清暂存、pushStatus 同步，暂存密钥同理加密搬运落盘后重启桥；改间隔后检查任务自动改到新间隔；成功不打扰、失败才报告。**代价先讲清：检查靠定时唤醒 Muse，启动后按间隔醒来**（1 分钟≈每天 1440 次、3 分钟≈480 次、5 分钟≈288 次、10 分钟≈144 次唤醒）；保持关则零消耗，保存后回主聊天喊 Muse 执行。用户关掉开关后停用检查任务。
+- **自动生效（无开关，脚本盯暂存）**：hook `qq-console-apply` 每 10 秒只读盯控制台暂存表，无暂存零唤醒零额度，有保存才唤醒 worker 应用设置/搬运密钥并同步控制台；休眠只延迟不丢失，失败不清暂存、5 分钟重试最多 5 次。旧定时检查（auto_apply 开关+间隔）已废弃，字段保留兼容，不要再建定时检查任务。
+
 - **状态同步**：用户打开控制台点刷新时，你把 health、绑定状态、队列积压、最近日志（不含密钥与消息正文）经 `pushStatus` 写进空间。
 
 ## 图片识图故障排查（V1.2 实测结论）
