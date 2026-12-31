@@ -26,6 +26,11 @@
   send-voice    发语音条：--session/--to/--key + --url 或 --file；
                 被动回复带 --msg-id，主动发送加 --proactive（群需群主
                 打开「机器人主动在群聊内发言」）
+  send-file     发文件：--session/--to/--key + --url 或 --file
+                （可选 --name 指定显示文件名）；被动回复带 --msg-id，
+                主动发送加 --proactive。收文件：主人发的文件附件自动
+                下载到 data/files/ 并随队列条目 files 字段交给 worker，
+                群友默认不收（guest_file_enabled）
   apply-staged  从 stdin 读控制台暂存设置 JSON，校验后写入 config
                 （桥热加载；自动生效定时检查用）
   health        打印健康状态 JSON（不含任何密钥）
@@ -73,6 +78,11 @@ MAX_VOICE_BYTES = 10 * 1024 * 1024  # 发语音上限（接口实测约 10MB）
 VOICE_EXTS = {".mp3", ".wav", ".ogg", ".silk", ".slk", ".amr"}
 VOICE_DIR = DATA / "voices"  # 收到的语音落盘处（0700，文件 0600）
 MAX_VOICES_PER_MSG = 2
+FILE_DIR = DATA / "files"  # 收到的文件落盘处（0700，文件 0600）
+MAX_FILE_BYTES = 30 * 1024 * 1024  # 收/发文件上限 30MB（base64 直传的保守值）
+MAX_FILES_PER_MSG = 2  # 单条消息最多下载文件数
+FILE_KEEP_DAYS = 7
+FILE_KEEP_MAX = 100
 # 网关加固：握手/Hello/发送/收帧全设超时，任一环节卡死都断开重连，
 # 不让进程活着但连接假死（看门狗只能靠心跳过期杀进程兜底）。
 WS_OPEN_TIMEOUT = 20      # WebSocket 握手超时（秒）
@@ -108,6 +118,8 @@ DEFAULT_CONFIG = {
     "auto_voice_reply_enabled": False,  # 是否使用语音回复（按概率）；默认关
     "voice_reply_probability": 30,  # 语音触发概率 %（0-100，控制台可调）
     "voice_receive_enabled": True,  # 收语音（QQ 自带转写）；默认开
+    "file_enabled": True,           # 文件收发总开关；False=不下载、send-file 拒绝
+    "guest_file_enabled": False,    # 群友可发文件开关；默认关（防刷/防恶意文件）
     "auto_apply_enabled": False,   # 控制台保存后自动生效开关；默认关
     "auto_apply_interval_min": 3,  # 自动生效检查间隔（分钟，1-60）
 }
@@ -176,6 +188,7 @@ STAGED_BOOL_KEYS = (
     "guest_video_enabled", "instant_no_at_enabled", "auto_apply_enabled",
     "voice_reply_enabled", "guest_voice_enabled",
     "auto_voice_reply_enabled", "voice_receive_enabled",
+    "file_enabled", "guest_file_enabled",
 )
 STAGED_INT_KEYS = {
     "guest_cooldown_secs": (0, 3600),
@@ -927,6 +940,8 @@ def extract_image_attachments(data: dict) -> list:
             if ctype and not is_image:
                 continue
             if not ctype and not is_image:
+                if "." in filename:
+                    continue  # 已知非图片扩展名（如 .zip/.pdf）是文件
                 # 无类型无文件名：仍尝试下载，靠文件头判格式兜底
                 pass
             add(url, ctype)
@@ -1431,9 +1446,131 @@ def download_voice_detailed(url: str, fetcher=None, clock=time.time,
     return str(path), ""
 
 
+# ---------------------------------------------------------------- 文件附件（收）
+_FILE_SKIP_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+                   ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+                   ".mp3", ".wav", ".ogg", ".silk", ".slk", ".amr")
+
+
+def extract_file_attachments(data: dict) -> list:
+    """提取文件附件 [{url, filename, content_type, size}]：消息本体 +
+    引用消息，递归扫描。图片/视频/语音附件不算文件（各走各的通道）；
+    按 url 去重。"""
+    found, seen = [], set()
+
+    def scan(atts):
+        if not isinstance(atts, list):
+            return
+        for a in atts:
+            if not isinstance(a, dict):
+                continue
+            url = (a.get("url") or a.get("download_url")
+                   or a.get("file_url") or a.get("media_url") or "")
+            if not url or url in seen:
+                continue
+            ctype = str(a.get("content_type") or a.get("mime_type")
+                        or "").lower()
+            filename = str(a.get("filename") or a.get("file_name")
+                           or "").strip()
+            low = filename.lower()
+            if ctype.startswith(("image/", "video/", "audio/")) or \
+                    ctype in ("image", "picture", "video", "voice"):
+                continue
+            if low.endswith(_FILE_SKIP_EXTS):
+                continue
+            is_file = (ctype.startswith(("application/", "text/"))
+                       or ctype in ("file", "document", "attachment")
+                       or ("." in low and not low.endswith(_FILE_SKIP_EXTS)))
+            if not is_file:
+                continue
+            seen.add(url)
+            try:
+                size = int(a.get("size") or a.get("file_size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            found.append({"url": url, "filename": filename,
+                          "content_type": ctype, "size": size})
+
+    def walk(obj, depth=0):
+        if depth > 6 or not isinstance(obj, dict):
+            return
+        scan(obj.get("attachments"))
+        for key in ("msg_elements", "elements"):
+            child = obj.get(key)
+            if isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+        for key in ("parallel_message", "message_reference", "reference",
+                    "quote", "quoted_message"):
+            child = obj.get(key)
+            if isinstance(child, dict):
+                walk(child, depth + 1)
+            elif isinstance(child, list):
+                for el in child:
+                    walk(el, depth + 1)
+
+    walk(data)
+    return found
+
+
+def _safe_filename(name: str) -> str:
+    """清洗文件名：只留 basename，去路径分隔与控制字符，限长。"""
+    base = Path(str(name or "")).name
+    base = "".join(c for c in base if c.isprintable() and c not in '/\\')
+    base = base.strip().strip(".")
+    return (base or "file")[:120]
+
+
+def download_file_detailed(url: str, filename: str = "", fetcher=None,
+                           clock=time.time, file_dir=None):
+    """下载文件到 data/files/（0700/0600），返回 (路径或 None, 原因)。
+    上限 MAX_FILE_BYTES；落盘名带时间戳+随机前缀防撞名，保留原文件名
+    后缀部分。文件内容不做任何执行/解压，worker 自行判断处理。"""
+    if not url.startswith(("https://", "http://")):
+        return None, "bad_scheme"
+    fetch = fetcher or (lambda u: _fetch_image_bytes(u, MAX_FILE_BYTES))
+    try:
+        blob = fetch(url)
+    except ValueError:
+        return None, "too_large"
+    except ImageFetchError as e:
+        return None, e.reason
+    except Exception as e:
+        return None, _classify_fetch_error(e)
+    if not blob:
+        return None, "empty"
+    if len(blob) > MAX_FILE_BYTES:
+        return None, "too_large"
+    d = Path(file_dir) if file_dir else FILE_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    name = (f"{int(clock())}-{os.urandom(4).hex()}-"
+            f"{_safe_filename(filename)}")
+    path = d / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, blob)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    # mtime 对齐下载时刻：清理按 clock 算保留期，避免刚落盘就被
+    # 当成旧文件删掉（时钟不一致/测试假时钟时尤其明显）。
+    try:
+        os.utime(path, (clock(), clock()))
+    except OSError:
+        pass
+    cleanup_images(image_dir=d, clock=clock,
+                   keep_days=FILE_KEEP_DAYS, keep_max=FILE_KEEP_MAX)
+    return str(path), ""
+
+
 class Bridge:
     def __init__(self, cfg=None, queue=None, clock=time.time,
                  image_fetcher=None, video_fetcher=None, voice_fetcher=None,
+                 file_fetcher=None,
                  bot_openid=None,
                  instant_sender=None, seen_store=None,
                  watch_config=False):
@@ -1444,6 +1581,7 @@ class Bridge:
         self._image_fetcher = image_fetcher
         self._video_fetcher = video_fetcher
         self._voice_fetcher = voice_fetcher
+        self._file_fetcher = file_fetcher
         self._seen = seen_store or SeenStore(clock=clock)
         self.instant_sender = instant_sender  # /ping /status 秒回发送器
         self._instant_last = {}  # 群友秒回冷却 sender -> ts（60 秒）
@@ -1727,6 +1865,42 @@ class Bridge:
                     content = f"{content}\n{note}" if content else note
         if voices and not content:
             content = "[语音]"
+        # 文件附件：主人默认可发（主聊天进不去时靠 QQ 传文件），群友
+        # 默认关（guest_file_enabled）。下载到 data/files/，路径随
+        # files 字段入队；下载失败把签名链接放 file_urls 内部兜底，
+        # 不在 QQ 回复里贴链接。文件只落盘不执行不解压。
+        files, file_urls = [], []
+        fatts = extract_file_attachments(data)
+        if fatts:
+            log(f"FILE_FOUND count={len(fatts)}")
+        file_allowed = bool(self.cfg.get("file_enabled", True)) and (
+            role != "guest"
+            or bool(self.cfg.get("guest_file_enabled", False)))
+        if fatts and not file_allowed:
+            note = (f"[有 {len(fatts[:MAX_FILES_PER_MSG])} 个文件，"
+                    "但收文件未开启（或群友未开放），未下载；"
+                    "请文字回复提示]")
+            content = f"{content}\n{note}" if content else note
+            fatts = []
+        for att in fatts[:MAX_FILES_PER_MSG]:
+            pth, why = download_file_detailed(
+                att["url"], filename=att["filename"],
+                fetcher=self._file_fetcher, clock=self._clock)
+            if pth:
+                files.append({"path": pth,
+                              "filename": _safe_filename(att["filename"]),
+                              "size": Path(pth).stat().st_size})
+            else:
+                file_urls.append(att["url"])
+                log(f"FILE_FAIL reason={why}")
+        for f in files:
+            note = (f"[文件: {f['filename']} "
+                    f"({max(1, f['size'] // 1024)}KB) 已下载到本地]")
+            content = f"{content}\n{note}" if content else note
+        if file_urls:
+            note = (f"[有 {len(file_urls)} 个文件本地下载失败，"
+                    "链接在 file_urls 里，走主聊天接力处理]")
+            content = f"{content}\n{note}" if content else note
         if session_type == "group":
             ctx = recent_group_context(group_openid)
             if ctx:
@@ -1746,11 +1920,13 @@ class Bridge:
             "videos": videos,  # [{path,frames,audio,duration}] worker 看帧听音
             "video_urls": video_urls,  # 下载失败兜底（带签名，勿外发）
             "voices": voices,  # 转写为空时下载的本地音频，worker 自己听
+            "files": files,  # [{path,filename,size}] 本地文件，worker 处理
+            "file_urls": file_urls,  # 下载失败兜底（带签名，勿外发）
         }
         n = self.queue.append(entry)
         log(f"QUEUED {session_type} role={role} pending={n} "
             f"images={len(images)} videos={len(videos)} "
-            f"voices={len(voices)}")
+            f"voices={len(voices)} files={len(files)}")
         if record_context_after:
             record_group_context(group_openid, sender,
                                  (data.get("content") or "").strip())
@@ -1972,9 +2148,41 @@ class Sender:
             if tmp:
                 Path(tmp).unlink(missing_ok=True)
 
+    def send_file(self, session_type: str, to_openid: str,
+                  msg_id: str = "", file_url: str = "",
+                  file_path: str = "", key: str = "",
+                  file_name: str = "", proactive: bool = False) -> dict:
+        """官方机器人发文件：file_type=4，msg_type=7。上传时带
+        file_name 指定显示名（不给则取本地文件名/直链末段）。
+        被动回复带 msg_id 占一次回复次数；proactive=True 主动发送。
+        file_enabled 关时拒绝。单文件上限 MAX_FILE_BYTES。"""
+        cfg = load_config()
+        if not cfg.get("file_enabled", True):
+            return {"ok": False, "parts": 0,
+                    "error": "发文件已关闭（file_enabled）"}
+        if not proactive and not msg_id:
+            return {"ok": False, "parts": 0,
+                    "error": "被动回复文件需要 --msg-id，主动发送加 --proactive"}
+        name = _safe_filename(file_name) if file_name else ""
+        if file_path:
+            fp = Path(file_path)
+            if not fp.is_file():
+                return {"ok": False, "parts": 0,
+                        "error": f"文件不存在: {file_path}"}
+            if not name:
+                name = _safe_filename(fp.name)
+        elif file_url and not name:
+            from urllib.parse import unquote, urlparse
+            name = _safe_filename(
+                unquote(Path(urlparse(file_url).path).name))
+        return self._send_media(session_type, to_openid, msg_id, 4,
+                                file_url, file_path, key, "文件",
+                                MAX_FILE_BYTES, proactive=proactive,
+                                extra_upload={"file_name": name})
+
     def _send_media(self, session_type, to_openid, msg_id, file_type,
                     media_url, media_path, key, label, max_bytes,
-                    proactive=False) -> dict:
+                    proactive=False, extra_upload=None) -> dict:
         """官方媒体接口（不用 OneBot）：上传拿 file_info 再发送。
         proactive=False 被动回复（带 msg_id/msg_seq）；True 主动发送
         （不带 msg_id，群需群主打开主动发言开关）。"""
@@ -1992,6 +2200,8 @@ class Sender:
             return {"ok": False, "parts": 0,
                     "error": f"未知 session_type: {session_type}"}
         upload = {"file_type": file_type, "srv_send_msg": False}
+        if extra_upload:
+            upload.update(extra_upload)
         if media_url:
             upload["url"] = media_url
         elif media_path:
@@ -2085,6 +2295,23 @@ def cmd_send_image(args) -> int:
     result = sender.send_image(args.session, args.to, args.msg_id,
                                image_url=args.url, image_path=args.file,
                                key=args.key)
+    if result["error"] == "SEND_ALREADY_SENT":
+        print("SEND_ALREADY_SENT")
+        return 0
+    if not result["ok"]:
+        print(f"SEND_FAILED {result['error']}", file=sys.stderr)
+        return 1
+    print("SEND_OK parts=1")
+    return 0
+
+
+def cmd_send_file(args) -> int:
+    app_id, app_secret = decrypt_secret()
+    sender = Sender(TokenManager(app_id, app_secret))
+    result = sender.send_file(args.session, args.to, args.msg_id,
+                              file_url=args.url, file_path=args.file,
+                              key=args.key, file_name=args.name,
+                              proactive=args.proactive)
     if result["error"] == "SEND_ALREADY_SENT":
         print("SEND_ALREADY_SENT")
         return 0
@@ -2537,6 +2764,10 @@ def cmd_health(_args) -> int:
         "auto_apply_interval_min": int(cfg.get("auto_apply_interval_min", 3)),
         "videos_stored": (len([p for p in VIDEO_DIR.iterdir() if p.is_file()])
                           if VIDEO_DIR.is_dir() else 0),
+        "file_enabled": bool(cfg.get("file_enabled", True)),
+        "guest_file_enabled": bool(cfg.get("guest_file_enabled", False)),
+        "files_stored": (len([p for p in FILE_DIR.iterdir() if p.is_file()])
+                         if FILE_DIR.is_dir() else 0),
     }, ensure_ascii=False))
     return 0
 
@@ -2580,6 +2811,17 @@ def main() -> int:
     svo.add_argument("--file", default="", help="本地语音路径 mp3/wav/ogg/silk")
     svo.add_argument("--proactive", action="store_true",
                      help="主动发送（不带 msg_id；群需群主打开主动发言开关）")
+    sf = sub.add_parser("send-file")
+    sf.add_argument("--session", choices=["c2c", "group"], required=True)
+    sf.add_argument("--to", required=True)
+    sf.add_argument("--msg-id", default="",
+                    help="被动回复的原消息 ID；主动发送可省")
+    sf.add_argument("--key", default="")
+    sf.add_argument("--url", default="", help="文件直链")
+    sf.add_argument("--file", default="", help="本地文件路径")
+    sf.add_argument("--name", default="", help="显示文件名（默认取原名）")
+    sf.add_argument("--proactive", action="store_true",
+                    help="主动发送（不带 msg_id；群需群主打开主动发言开关）")
     args = ap.parse_args()
     return {
         "init-secret": cmd_init_secret,
@@ -2593,6 +2835,7 @@ def main() -> int:
         "send-image": cmd_send_image,
         "send-video": cmd_send_video,
         "send-voice": cmd_send_voice,
+        "send-file": cmd_send_file,
     }[args.cmd](args)
 
 

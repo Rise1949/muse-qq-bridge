@@ -1206,3 +1206,86 @@ class TestAutoApply(unittest.TestCase):
                 qqbot.merge_staged_settings(cfg, bad)
         with self.assertRaises(ValueError):
             qqbot.merge_staged_settings(cfg, ["not-a-dict"])
+
+
+class TestFiles(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.queue = qqbot.PendingQueue(
+            Path(TMP) / "state" / f"pending-{self.id()}.json")
+
+    def _bridge(self, **over):
+        cfg = make_cfg(owner_c2c_openid="OWNER_C2C",
+                       owner_group_openids=["OWNER_GROUP"], **over)
+        return qqbot.Bridge(
+            cfg, queue=self.queue, clock=self.clock,
+            file_fetcher=lambda u: b"PK\x03\x04fake-zip",
+            seen_store=qqbot.SeenStore(
+                Path(TMP) / "data" / f"seen-{self.id()}-{len(over)}.json",
+                clock=self.clock))
+
+    def test_send_file_official_api(self):
+        qqbot.save_config(make_cfg())
+        calls = []
+
+        def fake_post(url, headers, payload):
+            calls.append((url, payload))
+            if url.endswith("/files"):
+                return 200, json.dumps({"file_info": "FI_FILE"})
+            return 200, "{}"
+
+        class FakeTM:
+            def token(self):
+                return "tok"
+
+        local = Path(TMP) / "data" / "mod-1.0.jar"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(b"jar-bytes")
+        sender = qqbot.Sender(FakeTM(), http_post=fake_post)
+        r = sender.send_file("c2c", "U1", "m1", file_path=str(local),
+                             key="file1")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(calls[0][0].endswith("/v2/users/U1/files"))
+        self.assertEqual(calls[0][1]["file_type"], 4)
+        self.assertEqual(calls[0][1]["file_name"], "mod-1.0.jar")
+        self.assertEqual(calls[1][1]["msg_type"], 7)
+        self.assertEqual(calls[1][1]["media"]["file_info"], "FI_FILE")
+        r2 = sender.send_file("c2c", "U1", "m1", file_path=str(local),
+                              key="file1")
+        self.assertEqual(r2["error"], "SEND_ALREADY_SENT")
+        self.assertEqual(len(calls), 2)
+        # 被动缺 msg_id / 文件不存在都拒绝，不发请求
+        self.assertFalse(sender.send_file(
+            "c2c", "U1", file_path=str(local))["ok"])
+        self.assertFalse(sender.send_file(
+            "c2c", "U1", "m2", file_path="/nope/x.zip")["ok"])
+        self.assertEqual(len(calls), 2)
+
+    def test_owner_file_downloaded_and_queued(self):
+        b = self._bridge()
+        e = b.handle_event("C2C_MESSAGE_CREATE", {
+            "id": "f1", "content": "帮我看看这个",
+            "author": {"user_openid": "OWNER_C2C"},
+            "attachments": [{
+                "content_type": "application/zip",
+                "filename": "recruit-1.3.17.zip",
+                "url": "https://example.com/recruit.zip"}],
+            "timestamp": "2026-12-31T00:20:00+08:00"})
+        self.assertEqual(len(e["files"]), 1)
+        self.assertEqual(e["files"][0]["filename"], "recruit-1.3.17.zip")
+        self.assertTrue(Path(e["files"][0]["path"]).is_file())
+        self.assertIn("[文件: recruit-1.3.17.zip", e["content"])
+        self.assertEqual(e["images"], [])  # zip 不误当图片
+
+    def test_guest_file_not_downloaded_by_default(self):
+        b = self._bridge()
+        e = b.handle_event("GROUP_AT_MESSAGE_CREATE", {
+            "id": "f2", "content": "@Muse 看文件", "group_openid": "GRP1",
+            "author": {"member_openid": "GUEST_FILE1"},
+            "attachments": [{
+                "content_type": "application/pdf",
+                "filename": "doc.pdf",
+                "url": "https://example.com/doc.pdf"}],
+            "timestamp": "2026-12-31T00:20:00+08:00"})
+        self.assertEqual(e["files"], [])
+        self.assertIn("收文件未开启", e["content"])

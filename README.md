@@ -1,4 +1,4 @@
-# Muse QQ 桥 V1.5（文字 + 图片识图 + 视频理解 + 收发语音）
+# Muse QQ 桥 V1.6（文字 + 图片识图 + 视频理解 + 收发语音 + 收发文件）
 
 新建独立 QQ 官方机器人 ⇄ 本桥（Muse 云端常驻）⇄ pending 队列 ⇄ hook 唤醒 Muse。
 私聊 + 群聊 @ 都支持。架构与队列格式照微信桥。
@@ -9,6 +9,7 @@
 - 视频理解与发送：私聊直接发视频、群聊视频+@ 或引用视频+@，抽帧+抽音轨理解后回复；`send-video` 往 QQ 发视频。群友发视频默认关，开启后每日上限可调（每人默认 2、全体默认 5，0=不限）
 - 收语音：私聊直接发语音条、群聊语音+@ 或引用语音+@，优先 QQ 自带转写当正文，转写为空下载音频 worker 自己听
 - 发语音：`send-voice` 往 QQ 发语音条（官方媒体接口 file_type=3，mp3 直传不用转 silk）；被动回复带 --msg-id，主动发送加 --proactive（群需群主打开「机器人主动在群聊内发言」）。主人要求语音回复时 worker 用 Muse 当前音色合成 mp3 再发；群友语音回复默认关（`guest_voice_enabled`）；「是否使用语音回复」`auto_voice_reply_enabled` 默认关，开着时主人回复按 `voice_reply_probability`（默认 30%，控制台 0–100 可调）概率改成语音条
+- 收发文件：主人发的文件附件自动下载到 data/files/（单文件限 30MB、单条最多 2 个、保留 7 天最多 100 个），入队带 files 路径交给 worker 处理；群友默认不收（`guest_file_enabled` 默认关，防刷/防恶意文件）。往 QQ 发文件用 `send-file`（官方媒体接口 file_type=4，可选 --name 指定显示名；被动回复带 --msg-id，主动发送加 --proactive）。总开关 `file_enabled` 默认开。文件只落盘，不自动执行/解压
 - 忽略 @全体成员：默认开（控制台开关），单独 @全体 不唤醒，同时 @全体+@机器人仍回复；只有 @ 到机器人本人才唤醒
 - 控制台（可选 Space）：状态/日志/权限开关/限额；保存后脚本盯暂存自动唤醒 Muse 应用生效，无开关、不用回主聊天喊
 - 秒回指令 `/ping`（回复文字可自定义）、主人 `/status`，不唤醒 Muse 不吃额度
@@ -16,7 +17,8 @@
 - 断线加固：网关全链路超时、心跳过期杀进程重拉、重连日志、去重持久化、队列孤儿回收、30 分钟全链路自检
 - 密钥 AES-256-GCM 加密落盘，经私人控制台加密暂存录入，永不进聊天
 
-## 更新注意事项（V1.5）
+## 更新注意事项（V1.6）
+V1.6 含：收发文件（send-file 官方接口 file_type=4、单文件限 30MB、被动+主动；收文件下载 data/files/ 保留 7 天最多 100 个、群友默认不收 guest_file_enabled 默认关、总开关 file_enabled 默认开；文件只落盘不执行不解压）。
 V1.5 含：发语音（send-voice 被动+主动、语音回复开关默认关+触发概率、控制台语音组）、收语音（QQ 自带转写当正文、转写为空下载音频兜底）。
 V1.4 含：视频接收理解+发送、忽略 @全体成员、群友视频每日上限可调、断线加固。（V1.4 的自动生效开关+检查间隔已在 V1.5 改为脚本盯暂存、无开关。）
 
@@ -57,13 +59,14 @@ V1.4 含：视频接收理解+发送、忽略 @全体成员、群友视频每日
 6. 实测顺序：主人私聊 → 主人群 @ → 群友 @（确认受限）→ 陌生人私聊（确认无反应）→ 大群正式使用。
 
 ## 已知限制
-- 图片识图发法：私聊直接发图即可（不用引用、不用 @）；群聊必须图和 @ 同一条，或引用图片消息再 @ 机器人，先发图再单独 @ 看不到。桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。文件未做。收语音已做：语音附件优先用 QQ 自带转写 asr_refer_text 当正文（[语音转文字]），转写为空才下载 WAV 到 data/voices/ 让 worker 自己听；voice_receive_enabled 默认开。
+- 图片识图发法：私聊直接发图即可（不用引用、不用 @）；群聊必须图和 @ 同一条，或引用图片消息再 @ 机器人，先发图再单独 @ 看不到。桥会把图片下载到云端本地 data/images/（目录 0700、文件 0600，单图限 10MB、只收 jpg/png/gif/webp、单条最多 4 张，保留 7 天且最多 200 张自动清理），入队消息带 images 本地路径，worker 读图后文字回复。群友也能发图识图答疑，权限与冷却/每日上限和文字一样；陌生人私聊的图片不下载。若本地下载失败（如 QQ 图片 CDN 从云端出口不可达），入队消息改带 image_urls 签名链接，走主聊天接力：hook worker 没有实时浏览器、browser.open 文本抓取也拿不到图片，worker 不在 QQ 回复失败，而在 summary 里附【待主聊天接力看图】块（session_type、to、msg_id、role、restricted、用户原话、image_urls；签名链接只出现在内部 summary，不写日志、不外发）。主聊天收到接力块后立刻用实时浏览器 browser.browse 打开图片（只看图返回描述和图中文字，不点击/登录/下载/转发，链接不复述），再用 run-qq.sh send --session <c2c|group> --to <to> --msg-id <msg_id> --key <msg_id> 被动回复 QQ（原消息 60 分钟窗口内，尽快处理）；guest 图片同样接力，回复前按 guest 受限规矩只闲聊答疑、不透露主人私人信息。浏览器也打不开时，主聊天才在 QQ 如实回复图没打开、请重发。收文件已做（见下）。收语音已做：语音附件优先用 QQ 自带转写 asr_refer_text 当正文（[语音转文字]），转写为空才下载 WAV 到 data/voices/ 让 worker 自己听；voice_receive_enabled 默认开。
 - 被动回复窗口：单聊/群聊 60 分钟（群主为管理员时群聊每条可回 50 次，单聊 4 次、群聊默认 5 次）；冷启动约 1 分钟在窗口内。主动推送未做（官方限制多、用户可关）。
 - 主人插话优先：主人消息入队时排到群友消息前面。
 - 往 QQ 发图片：`run-qq.sh send-image --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口，不用 OneBot；占一次被动回复次数。
 - 视频理解发法：私聊直接发视频；群聊视频和 @ 同一条，或引用视频消息再 @ 机器人。桥下载到 data/videos/（0700/0600，单视频限 50MB、只收 mp4/webm/avi、单条最多 2 个，保留 7 天最多 50 个文件自动清理），用 ffmpeg 均匀抽最多 6 帧 jpg + 抽音轨 mp3（无音轨则无），入队消息带 videos（path/frames/audio/duration），worker 看帧听音后文字回复。帧是均匀抽样，不是逐秒看完。需要本机装 ffmpeg。主人可用；群友默认关（config `video_enabled` 总开关默认开、`guest_video_enabled` 默认关，控制台可调），群友额度单独计、控制台视频组可调：`guest_video_daily_limit` 每人每日默认 2 个、`guest_video_daily_total_limit` 全体每日默认 5 个（0=不限），额度不足文字回复「今天的视频额度用完了，明天再发吧」。下载失败（如 CDN 不可达）入队带 video_urls 签名链接，同图片走主聊天浏览器接力（【待主聊天接力看视频】块），签名链接不写日志、不外发。
 - 往 QQ 发视频：`run-qq.sh send-video --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径`（或 `--url 直链`），官方媒体接口 file_type=2，不用 OneBot；占一次被动回复次数。为什么压缩：QQ 官方媒体接口单文件上限实测约 10MB，超限报 40093011 直接发不出去（接收下载上限仍是 50MB，不受影响）。所以本地文件超 10MB 会先自动用 ffmpeg 压缩（720 宽，仍超再 480 宽）再发送，压缩失败明确报错；压缩后发出的视频，桥会紧接着在 QQ 补一条文字说明原因（「原视频 XXMB 超过 QQ 官方接口约 10MB 上限，已自动压缩后发送」，私聊群聊都发，未压缩不发；说明发送失败不影响视频已发，只记日志）。`--url` 直链无法本地压缩，须直链本身在约 10MB 内。
 - 往 QQ 发语音：`run-qq.sh send-voice --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地mp3`（或 `--url 直链`），官方媒体接口 file_type=3，mp3/wav/ogg/silk/amr，单文件 ≤10MB；占一次被动回复次数。主动发送加 `--proactive` 且不带 --msg-id（群需群主打开「机器人主动在群聊内发言」开关，私聊受主动配额限制）。主人让 Muse 语音回复时，worker 用 `/opt/hatch/bin/tts speak --language zh` 以 Muse 当前说话音色（default）合成 mp3 再 send-voice；在这里换音色，QQ 语音跟着换。群友要求语音回复默认拒绝（`guest_voice_enabled` 默认关，控制台可开）。「是否使用语音回复」`auto_voice_reply_enabled` 默认关：关时只有主人明确要求才发语音；开时每条主人回复（≤200 字）按 `voice_reply_probability` 概率（默认 30%，控制台可调 0–100）改成语音条，超长仍文字。`voice_reply_enabled` 为配置项总开关（默认开，不上控制台），关时 send-voice 直接拒绝。
+- 往 QQ 发文件：`run-qq.sh send-file --session c2c|group --to OPENID --msg-id ID --key 幂等键 --file 本地路径 [--name 显示名]`（或 `--url 直链`），官方媒体接口 file_type=4，单文件限 30MB；占一次被动回复次数。主动发送加 `--proactive` 且不带 --msg-id（群需群主打开「机器人主动在群聊内发言」）。收文件：主人私聊直接发文件、群聊文件+@ 或引用文件+@，桥下载到 data/files/（0700/0600）入队带 files（path/filename/size）；下载失败入队带 file_urls 签名链接走主聊天接力，不在 QQ 贴链接。群友文件默认不下载（`guest_file_enabled` 默认关），只文字提示未开启。收到文件只落盘，不自动执行、不自动解压，worker 按主人指令处理。
 - 群友识图单独额度：config `guest_image_daily_limit`（每人每日张数，默认 5，0=不限）、`guest_image_daily_total_limit`（全体每日，默认 20，0=不限），控制台可自由调配；额度不足的图不识图，文字回复告知「今天的识图额度用完了，明天再发吧」，文字部分照常回答。主人识图不受限。
 - 指定群与黑名单：config `group_allowlist` 非空时只响应名单内群的群友（主人不受限），`guest_blocklist` 里的群友一律忽略；控制台可填，一行一个。
 - 长文本按 1500 字分段；分段每段占一次被动回复次数，超长回复注意次数上限。
